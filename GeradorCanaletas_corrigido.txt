@@ -1,0 +1,2143 @@
+Imports System.Collections.Generic
+Imports System.Globalization
+
+'====================================================================================================
+' GERADOR DE CANALETAS, TRILHOS DIN E QUADROS ELÉTRICOS - INVENTOR 2024
+' Versão revisada: correções de bugs e melhorias aplicadas sobre o arquivo completo anterior.
+' Uso: regra do iLogic (dialogos WinForms proprios; menu inicial via InputListBox).
+'====================================================================================================
+' CONVENÇÃO DE UNIDADES:
+'   - API do Inventor usa CENTÍMETROS internamente.
+'   - UI do usuário usa MILÍMETROS.
+'   - Sufixo MM = milímetros; CM = centímetros.
+'   - Conversão: X_cm = X_mm / 10.0
+'
+' CORTES NAS EXTREMIDADES (mutuamente exclusivos):
+'   - 45°: chanfro nas duas pontas (para cantos em esquadro)
+'   - 90°: encaixe reto (Superior / Inferior / Duplo) na tampa
+'   - Nenhum: junção reta
+'====================================================================================================
+
+'====================================================================================================
+' MENU PRINCIPAL
+'====================================================================================================
+Sub Main()
+  Try
+    ' Valida versão do Inventor (2024 = 28)
+    If ThisApplication.SoftwareVersion.Major < 28 Then
+        MessageBox.Show("Este gerador requer Inventor 2024 ou superior.", "Versão incompatível", MessageBoxButtons.OK, MessageBoxIcon.Error)
+        Return
+    End If
+
+    Select Case MostrarMenuPrincipal()
+        Case 1
+            ExecutarCriarCanaleta()
+        Case 2
+            ExecutarCriarTrilho()
+        Case 3
+            ExecutarCriarQuadro()
+    End Select
+  Catch ex As Exception
+    Log("ERRO Main: " & ex.ToString())
+    MessageBox.Show("Erro inesperado:" & vbCrLf & ex.Message, "Gerador - Inventor 2024", MessageBoxButtons.OK, MessageBoxIcon.Error)
+  End Try
+End Sub
+
+'====================================================================================================
+' CONSTANTES DE LAYOUT (cm)
+'====================================================================================================
+Private Const COMPRIMENTO_MIN_MM As Double = 50.0
+Private Const QUADRO_MIN_MM As Double = 500.0
+Private Const COMPRIMENTO_MAX_MM As Double = 10000.0
+Private Const PASSO_FURO_CANALETA_CM As Double = 2.0
+Private Const PASSO_FURO_TRILHO_25_CM As Double = 2.5
+Private Const PASSO_FURO_TRILHO_50_CM As Double = 5.0
+Private Const PROFUNDIDADE_FURO_TRILHO_CM As Double = 2.0
+Private Const ENCAIXE_FOLGA_CM As Double = 0.1
+Private Const ENCAIXE_PROFUNDIDADE_CM As Double = 1.0
+Private Const ENCAIXE_LARGURA_ABAS_CM As Double = 0.2
+
+
+'====================================================================================================
+' FLUXOS DE ENTRADA DO USUÁRIO
+'====================================================================================================
+Private Sub ExecutarCriarCanaleta()
+    Dim etiquetaCanaleta As String = "", tipoRasgo As String = "", tipoCorte90 As String = "Nenhum"
+    Dim cortarEsquinas45 As Boolean = False, comprimentoMM As Double, pastaSaida As String = ""
+    If Not MostrarDialogoCanaleta(etiquetaCanaleta, tipoRasgo, cortarEsquinas45, tipoCorte90, comprimentoMM, pastaSaida) Then Return
+
+    Dim canaletaX As Double, canaletaY As Double
+    If Not ObterDimensoesCanaleta(etiquetaCanaleta, canaletaX, canaletaY) Then
+        MessageBox.Show("Tamanho de canaleta não suportado: " & etiquetaCanaleta, "Aviso", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        Return
+    End If
+
+    If Not ConfirmarComprimentoGrande(comprimentoMM) Then Return
+    Log("Canaleta " & (etiquetaCanaleta) & " " & (comprimentoMM) & "mm | rasgo=" & (tipoRasgo) & " | 45=" & (cortarEsquinas45) & " | 90=" & (tipoCorte90))
+
+    Dim sCaminhoBase As String = CaminhoBaseSaida(pastaSaida)
+    Dim sufixo As String = "_" & SufixoArquivo(tipoRasgo) & "_" & SufixoCorte(cortarEsquinas45, tipoCorte90)
+    Dim caminhoCorpo As String = System.IO.Path.Combine(sCaminhoBase, "Corpo " & etiquetaCanaleta & " " & FormatarMM(comprimentoMM) & "mm" & sufixo & ".ipt")
+    Dim caminhoTampa As String = System.IO.Path.Combine(sCaminhoBase, "Tampa " & etiquetaCanaleta & " " & FormatarMM(comprimentoMM) & "mm" & sufixo & ".ipt")
+    Dim caminhoCanaleta As String = System.IO.Path.Combine(sCaminhoBase, "Canaleta " & etiquetaCanaleta & " " & FormatarMM(comprimentoMM) & "mm" & sufixo & ".iam")
+    If Not ConfirmarArquivosSaida({caminhoCorpo, caminhoTampa, caminhoCanaleta}) Then Return
+
+    If ExecutarComSilentOperacao(
+        Sub()
+            CriarCanaletaCompleta(canaletaX, canaletaY, comprimentoMM, tipoRasgo, cortarEsquinas45, tipoCorte90, caminhoCorpo, caminhoTampa, caminhoCanaleta, True, True)
+        End Sub,
+        "Erro ao criar canaleta:", {caminhoCorpo, caminhoTampa, caminhoCanaleta}) Then
+        MessageBox.Show("Canaleta criada com sucesso em:" & vbCrLf & caminhoCanaleta, "Concluído", MessageBoxButtons.OK, MessageBoxIcon.Information)
+        OferecerRelatorioHTML("Canaleta " & etiquetaCanaleta,
+            New List(Of KeyValuePair(Of String, String)) From {
+                New KeyValuePair(Of String, String)("Canaleta", etiquetaCanaleta),
+                New KeyValuePair(Of String, String)("Rasgo", tipoRasgo),
+                New KeyValuePair(Of String, String)("Corte", If(cortarEsquinas45, "45°", If(tipoCorte90 = "Nenhum", "Nenhum", "90° " & tipoCorte90))),
+                New KeyValuePair(Of String, String)("Comprimento (mm)", FormatarMM(comprimentoMM))},
+            {caminhoCorpo, caminhoTampa, caminhoCanaleta}, caminhoCanaleta)
+    End If
+End Sub
+
+Private Sub ExecutarCriarTrilho()
+    Dim etiquetaTrilho As String = "", tipoFuro As String = "", comprimentoMM As Double, pastaSaida As String = ""
+    If Not MostrarDialogoTrilho(etiquetaTrilho, tipoFuro, comprimentoMM, pastaSaida) Then Return
+
+    If Not ConfirmarComprimentoGrande(comprimentoMM) Then Return
+    Log("Trilho " & (etiquetaTrilho) & " " & (comprimentoMM) & "mm | furo=" & (tipoFuro))
+
+    Dim sCaminhoBase As String = CaminhoBaseSaida(pastaSaida)
+    Dim caminhoTrilho As String = System.IO.Path.Combine(sCaminhoBase, "Trilho " & etiquetaTrilho & " " & FormatarMM(comprimentoMM) & "mm_" & SufixoArquivo(tipoFuro) & ".ipt")
+    If Not ConfirmarArquivosSaida({caminhoTrilho}) Then Return
+
+    If ExecutarComSilentOperacao(
+        Sub()
+            CriarPecaTrilho(etiquetaTrilho, tipoFuro, comprimentoMM, caminhoTrilho, True, True)
+        End Sub,
+        "Erro ao criar trilho DIN:", {caminhoTrilho}) Then
+        MessageBox.Show("Trilho DIN criado com sucesso em:" & vbCrLf & caminhoTrilho, "Concluído", MessageBoxButtons.OK, MessageBoxIcon.Information)
+        OferecerRelatorioHTML("Trilho DIN " & etiquetaTrilho,
+            New List(Of KeyValuePair(Of String, String)) From {
+                New KeyValuePair(Of String, String)("Trilho", etiquetaTrilho),
+                New KeyValuePair(Of String, String)("Furação", tipoFuro),
+                New KeyValuePair(Of String, String)("Comprimento (mm)", FormatarMM(comprimentoMM))},
+            {caminhoTrilho}, caminhoTrilho)
+    End If
+End Sub
+
+Private Sub ExecutarCriarQuadro()
+    Dim etiquetaCanaleta As String = "", tipoRasgo As String = ""
+    Dim etiquetaTrilho As String = "", tipoFuroTrilho As String = ""
+    Dim larguraMM As Double, alturaMM As Double, niveis As Integer, moldura As String = "45", pastaSaida As String = ""
+    If Not MostrarDialogoQuadro(etiquetaCanaleta, tipoRasgo, etiquetaTrilho, tipoFuroTrilho,
+                                larguraMM, alturaMM, niveis, moldura, pastaSaida) Then Return
+
+    Dim canaletaX As Double, canaletaY As Double
+    If Not ObterDimensoesCanaleta(etiquetaCanaleta, canaletaX, canaletaY) Then
+        MessageBox.Show("Tamanho de canaleta não suportado: " & etiquetaCanaleta, "Aviso", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        Return
+    End If
+    Dim larguraTrilhoCm As Double, alturaTrilhoCm As Double
+    If Not ObterDimensoesTrilho(etiquetaTrilho, larguraTrilhoCm, alturaTrilhoCm) Then
+        MessageBox.Show("Modelo de trilho DIN não suportado: " & etiquetaTrilho, "Aviso", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        Return
+    End If
+
+    ' Comprimento interno: entre as duas canaletas verticais da moldura.
+    ' (Antes era largura - 200 mm fixo, o que deixava vão assimétrico
+    '  sempre que a canaleta não tinha 100 mm de largura.)
+    Dim longIntMM As Double = larguraMM - (2.0 * canaletaX * 10.0)
+    If longIntMM < COMPRIMENTO_MIN_MM Then
+        MessageBox.Show("A largura informada é muito pequena para a canaleta selecionada. Mínimo: " & (FormatarMM(2.0 * canaletaX * 10.0 + COMPRIMENTO_MIN_MM)) & " mm.", "Aviso", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        Return
+    End If
+
+    Dim larguraCm As Double = larguraMM / 10.0
+    Dim alturaCm As Double = alturaMM / 10.0
+    Dim espacoLivreCm As Double = (alturaCm - (niveis + 1) * canaletaX) / niveis
+    If Double.IsNaN(espacoLivreCm) OrElse Double.IsInfinity(espacoLivreCm) Then
+        MessageBox.Show("Não foi possível calcular o espaço livre entre níveis. Verifique as dimensões.", "Aviso", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        Return
+    End If
+
+    If espacoLivreCm < larguraTrilhoCm + 1.0 Then
+        Dim alturaMinMM As Double = ((niveis + 1) * canaletaX + niveis * (larguraTrilhoCm + 1.0)) * 10.0
+        MessageBox.Show("A altura informada não comporta " & (niveis) & " níveis com essa canaleta e trilho DIN. Altura mínima: " & (FormatarMM(alturaMinMM)) & " mm.", "Aviso", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        Return
+    End If
+
+    If Not ConfirmarComprimentoGrande(System.Math.Max(larguraMM, alturaMM)) Then Return
+    Log("Quadro " & (larguraMM) & "x" & (alturaMM) & "mm | niveis=" & (niveis) & " | canaleta=" & (etiquetaCanaleta) & " | trilho=" & (etiquetaTrilho))
+
+    Dim sCaminhoBase As String = CaminhoBaseSaida(pastaSaida)
+    ' Moldura 45: pecas com comprimento total e chanfro.
+    ' 90H: horizontais inteiras por cima, verticais retas entre elas.
+    ' 90V: verticais inteiras por cima, horizontais retas entre elas.
+    Dim moldura45 As Boolean = (moldura = "45")
+    Dim sufixoMoldura As String = "_" & moldura & "_"
+    Dim comprimentoHorizontalMM As Double = If(moldura = "90V", larguraMM - 2.0 * canaletaX * 10.0, larguraMM)
+    Dim comprimentoVerticalMM As Double = If(moldura = "90H", alturaMM - 2.0 * canaletaX * 10.0, alturaMM)
+
+    Dim caminhoCorpoH As String = System.IO.Path.Combine(sCaminhoBase, "Corpo " & etiquetaCanaleta & " " & FormatarMM(comprimentoHorizontalMM) & "mm" & sufixoMoldura & SufixoArquivo(tipoRasgo) & ".ipt")
+    Dim caminhoTampaH As String = System.IO.Path.Combine(sCaminhoBase, "Tampa " & etiquetaCanaleta & " " & FormatarMM(comprimentoHorizontalMM) & "mm" & sufixoMoldura & SufixoArquivo(tipoRasgo) & ".ipt")
+    Dim caminhoCanaletaH As String = System.IO.Path.Combine(sCaminhoBase, "Canaleta " & etiquetaCanaleta & " " & FormatarMM(comprimentoHorizontalMM) & "mm" & sufixoMoldura & SufixoArquivo(tipoRasgo) & ".iam")
+
+    Dim caminhoCorpoV As String = System.IO.Path.Combine(sCaminhoBase, "Corpo " & etiquetaCanaleta & " " & FormatarMM(comprimentoVerticalMM) & "mm" & sufixoMoldura & SufixoArquivo(tipoRasgo) & ".ipt")
+    Dim caminhoTampaV As String = System.IO.Path.Combine(sCaminhoBase, "Tampa " & etiquetaCanaleta & " " & FormatarMM(comprimentoVerticalMM) & "mm" & sufixoMoldura & SufixoArquivo(tipoRasgo) & ".ipt")
+    Dim caminhoCanaletaV As String = System.IO.Path.Combine(sCaminhoBase, "Canaleta " & etiquetaCanaleta & " " & FormatarMM(comprimentoVerticalMM) & "mm" & sufixoMoldura & SufixoArquivo(tipoRasgo) & ".iam")
+
+    Dim caminhoCorpoH1 As String = System.IO.Path.Combine(sCaminhoBase, "Corpo " & etiquetaCanaleta & " " & FormatarMM(longIntMM) & "mm_" & SufixoArquivo(tipoRasgo) & "_Reto.ipt")
+    Dim caminhoTampaH1 As String = System.IO.Path.Combine(sCaminhoBase, "Tampa " & etiquetaCanaleta & " " & FormatarMM(longIntMM) & "mm_" & SufixoArquivo(tipoRasgo) & "_Reto.ipt")
+    Dim caminhoCanaletaH1 As String = System.IO.Path.Combine(sCaminhoBase, "Canaleta " & etiquetaCanaleta & " " & FormatarMM(longIntMM) & "mm_" & SufixoArquivo(tipoRasgo) & "_Reto.iam")
+
+    Dim caminhoTrilho As String = System.IO.Path.Combine(sCaminhoBase, "Trilho " & etiquetaTrilho & " " & FormatarMM(longIntMM) & "mm_" & SufixoArquivo(tipoFuroTrilho) & ".ipt")
+    Dim caminhoQuadro As String = System.IO.Path.Combine(sCaminhoBase, "Quadro " & FormatarMM(larguraMM) & "x" & FormatarMM(alturaMM) & "mm " & niveis & "N Can" & etiquetaCanaleta & " Tri" & etiquetaTrilho & "_" & SufixoArquivo(tipoRasgo) & "_" & SufixoArquivo(tipoFuroTrilho) & "_Mold" & moldura & ".iam")
+
+    Dim arquivosSaida As New List(Of String) From {caminhoCorpoH, caminhoTampaH, caminhoCanaletaH, caminhoTrilho, caminhoQuadro}
+    If alturaMM <> larguraMM OrElse Not moldura45 Then
+        arquivosSaida.AddRange({caminhoCorpoV, caminhoTampaV, caminhoCanaletaV})
+    Else
+        caminhoCanaletaV = caminhoCanaletaH
+    End If
+    If niveis > 1 Then arquivosSaida.AddRange({caminhoCorpoH1, caminhoTampaH1, caminhoCanaletaH1})
+    If Not ConfirmarArquivosSaida(arquivosSaida) Then Return
+
+    If ExecutarComSilentOperacao(
+        Sub()
+            ' Fecha o quadro antigo ANTES de regenerar as pecas que ele referencia,
+            ' senão os arquivos ficam em uso e o SaveAs falha.
+            FecharSeAberto(caminhoQuadro, True)
+
+            ' 1. Gera canaletas da moldura externa (45°), intermediária (reta) e o trilho DIN
+            CriarCanaletaCompleta(canaletaX, canaletaY, comprimentoHorizontalMM, tipoRasgo, moldura45, "Nenhum", caminhoCorpoH, caminhoTampaH, caminhoCanaletaH, False, True)
+
+            If alturaMM <> larguraMM OrElse Not moldura45 Then
+                CriarCanaletaCompleta(canaletaX, canaletaY, comprimentoVerticalMM, tipoRasgo, moldura45, "Nenhum", caminhoCorpoV, caminhoTampaV, caminhoCanaletaV, False, True)
+            End If
+
+            If niveis > 1 Then
+                CriarCanaletaCompleta(canaletaX, canaletaY, longIntMM, tipoRasgo, False, "Nenhum", caminhoCorpoH1, caminhoTampaH1, caminhoCanaletaH1, False, True)
+            End If
+
+            CriarPecaTrilho(etiquetaTrilho, tipoFuroTrilho, longIntMM, caminhoTrilho, False, True)
+
+            ' 2. Montagem final do Quadro (.iam)
+
+            Dim oDocMontagem As AssemblyDocument = NovaMontagem()
+            Dim oDefMontagem As AssemblyComponentDefinition = oDocMontagem.ComponentDefinition
+            Dim oGeoTrans As TransientGeometry = ThisApplication.TransientGeometry
+            Dim oOrigem As Inventor.Point = oGeoTrans.CreatePoint(0, 0, 0)
+            Dim oMatriz As Matrix
+            Dim oOcorrencia As ComponentOccurrence
+
+            ' Canaleta horizontal inferior
+            oMatriz = oGeoTrans.CreateMatrix()
+            oMatriz.SetTranslation(oGeoTrans.CreateVector(If(moldura = "90V", canaletaX, 0.0), 0.0, canaletaX))
+            oOcorrencia = oDefMontagem.Occurrences.Add(caminhoCanaletaH, oMatriz)
+            oOcorrencia.Grounded = True
+
+            ' Canaleta horizontal superior (180° em Y)
+            oMatriz = oGeoTrans.CreateMatrix()
+            oMatriz.SetToRotation(System.Math.PI, oGeoTrans.CreateVector(0, 1, 0), oOrigem)
+            oMatriz.SetTranslation(oGeoTrans.CreateVector(If(moldura = "90V", larguraCm - canaletaX, larguraCm), 0.0, alturaCm - canaletaX))
+            oOcorrencia = oDefMontagem.Occurrences.Add(caminhoCanaletaH, oMatriz)
+            oOcorrencia.Grounded = True
+
+            ' Canaleta vertical esquerda (+90° em Y)
+            oMatriz = oGeoTrans.CreateMatrix()
+            oMatriz.SetToRotation(System.Math.PI / 2.0, oGeoTrans.CreateVector(0, 1, 0), oOrigem)
+            oMatriz.SetTranslation(oGeoTrans.CreateVector(canaletaX, 0.0, If(moldura = "90H", alturaCm - canaletaX, alturaCm)))
+            oOcorrencia = oDefMontagem.Occurrences.Add(caminhoCanaletaV, oMatriz)
+            oOcorrencia.Grounded = True
+
+            ' Canaleta vertical direita (-90° em Y)
+            oMatriz = oGeoTrans.CreateMatrix()
+            oMatriz.SetToRotation(-System.Math.PI / 2.0, oGeoTrans.CreateVector(0, 1, 0), oOrigem)
+            oMatriz.SetTranslation(oGeoTrans.CreateVector(larguraCm - canaletaX, 0.0, If(moldura = "90H", canaletaX, 0.0)))
+            oOcorrencia = oDefMontagem.Occurrences.Add(caminhoCanaletaV, oMatriz)
+            oOcorrencia.Grounded = True
+
+            ' Trilhos DIN e canaletas horizontais internas
+            For i As Integer = 1 To niveis
+                Dim zIni As Double = canaletaX + (i - 1) * (espacoLivreCm + canaletaX)
+                Dim zCentro As Double = zIni + (espacoLivreCm / 2.0)
+
+                oMatriz = oGeoTrans.CreateMatrix()
+                oMatriz.SetToRotation(-System.Math.PI / 2.0, oGeoTrans.CreateVector(1, 0, 0), oOrigem)
+                oMatriz.SetTranslation(oGeoTrans.CreateVector(canaletaX, alturaTrilhoCm, zCentro + (larguraTrilhoCm / 2.0)))
+                oOcorrencia = oDefMontagem.Occurrences.Add(caminhoTrilho, oMatriz)
+                oOcorrencia.Grounded = True
+
+                If i < niveis Then
+                    Dim zCanal As Double = canaletaX + i * (espacoLivreCm + canaletaX)
+                    oMatriz = oGeoTrans.CreateMatrix()
+                    oMatriz.SetTranslation(oGeoTrans.CreateVector(canaletaX, 0.0, zCanal))
+                    oOcorrencia = oDefMontagem.Occurrences.Add(caminhoCanaletaH1, oMatriz)
+                    oOcorrencia.Grounded = True
+                End If
+            Next
+
+            oDocMontagem.Update()
+            Try
+                oDocMontagem.Views.Item(1).Fit()
+            Catch
+            End Try
+            SalvarDocumento(oDocMontagem, caminhoQuadro)
+
+        End Sub,
+        "Erro ao criar quadro elétrico:", arquivosSaida) Then
+        MessageBox.Show("Quadro elétrico criado com sucesso em:" & vbCrLf & caminhoQuadro, "Concluído", MessageBoxButtons.OK, MessageBoxIcon.Information)
+        OferecerRelatorioHTML("Quadro " & FormatarMM(larguraMM) & "x" & FormatarMM(alturaMM),
+            New List(Of KeyValuePair(Of String, String)) From {
+                New KeyValuePair(Of String, String)("Canaleta", etiquetaCanaleta),
+                New KeyValuePair(Of String, String)("Rasgo", tipoRasgo),
+                New KeyValuePair(Of String, String)("Trilho", etiquetaTrilho),
+                New KeyValuePair(Of String, String)("Furação trilho", tipoFuroTrilho),
+                New KeyValuePair(Of String, String)("Moldura", moldura),
+                New KeyValuePair(Of String, String)("Largura (mm)", FormatarMM(larguraMM)),
+                New KeyValuePair(Of String, String)("Altura (mm)", FormatarMM(alturaMM)),
+                New KeyValuePair(Of String, String)("Níveis", niveis.ToString(CultureInfo.InvariantCulture))},
+            arquivosSaida, caminhoQuadro)
+    End If
+End Sub
+
+'====================================================================================================
+' CAIXAS DE SELEÇÃO E TABELAS DE DIMENSÕES
+'====================================================================================================
+'====================================================================================================
+' DIALOGOS WINFORMS (um dialogo por fluxo, validacao ao vivo, resumo e ultimo usado)
+'====================================================================================================
+Private Function TentarParseNumero(ByVal texto As String, ByVal minimo As Double, ByVal maximo As Double,
+                                   ByRef resultado As Double, ByRef erro As String) As Boolean
+    resultado = 0.0
+    erro = ""
+    If String.IsNullOrWhiteSpace(texto) Then
+        erro = "Informe um número."
+        Return False
+    End If
+    If texto.IndexOf("e"c) >= 0 OrElse texto.IndexOf("E"c) >= 0 Then
+        erro = "Sem notação científica."
+        Return False
+    End If
+    If System.Text.RegularExpressions.Regex.IsMatch(texto.Trim(), "^[+-]?\d{1,3}(\.\d{3})+") Then
+        erro = "Valor ambíguo: informe sem separador de milhar (ex.: 1000 ou 1000,5)."
+        Return False
+    End If
+    Dim normalizado As String = NormalizarTextoNumero(texto)
+    Dim valido As Boolean = Double.TryParse(normalizado, NumberStyles.Float, CultureInfo.InvariantCulture, resultado)
+    If Not valido Then valido = Double.TryParse(normalizado, NumberStyles.Float, CultureInfo.CurrentCulture, resultado)
+    If Not valido OrElse Double.IsNaN(resultado) OrElse Double.IsInfinity(resultado) Then
+        erro = "Informe um número válido."
+        Return False
+    End If
+    resultado = System.Math.Round(resultado, 3)
+    If resultado < minimo Then
+        erro = "Mínimo: " & (FormatarMM(minimo)) & " mm."
+        Return False
+    End If
+    If maximo > 0 AndAlso resultado > maximo Then
+        erro = "Máximo: " & (FormatarMM(maximo)) & " mm."
+        Return False
+    End If
+    Return True
+End Function
+
+Private Function CaminhoPreset() As String
+    Return System.IO.Path.Combine(
+        System.Environment.GetFolderPath(System.Environment.SpecialFolder.ApplicationData),
+        "GeradorCanaletas", "ultimo_usado.txt")
+End Function
+
+Private Function LerPreset() As Dictionary(Of String, String)
+    Dim d As New Dictionary(Of String, String)(StringComparer.OrdinalIgnoreCase)
+    Try
+        Dim caminho As String = CaminhoPreset()
+        If System.IO.File.Exists(caminho) Then
+            For Each linha As String In System.IO.File.ReadAllLines(caminho)
+                Dim i As Integer = linha.IndexOf("="c)
+                If i > 0 Then d(linha.Substring(0, i).Trim()) = linha.Substring(i + 1).Trim()
+            Next
+        End If
+    Catch
+    End Try
+    Return d
+End Function
+
+Private Sub SalvarPreset(ByVal valores As Dictionary(Of String, String))
+    Try
+        Dim d As Dictionary(Of String, String) = LerPreset()
+        For Each par As KeyValuePair(Of String, String) In valores
+            d(par.Key) = par.Value
+        Next
+        Dim caminho As String = CaminhoPreset()
+        System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(caminho))
+        Dim linhas As New List(Of String)
+        For Each par As KeyValuePair(Of String, String) In d
+            linhas.Add(par.Key & "=" & par.Value)
+        Next
+        System.IO.File.WriteAllLines(caminho, linhas)
+    Catch ex As Exception
+        Log("Aviso: nao foi possivel salvar preset: " & ex.Message)
+    End Try
+End Sub
+
+Private Function PresetValor(ByVal d As Dictionary(Of String, String), ByVal chave As String, ByVal padrao As String) As String
+    Dim v As String = Nothing
+    If d.TryGetValue(chave, v) AndAlso Not String.IsNullOrWhiteSpace(v) Then Return v
+    Return padrao
+End Function
+
+Private Function NovoFormulario(ByVal titulo As String, ByVal largura As Integer, ByVal altura As Integer) As System.Windows.Forms.Form
+    Return New System.Windows.Forms.Form() With {
+        .Text = titulo,
+        .Width = largura, .Height = altura,
+        .StartPosition = System.Windows.Forms.FormStartPosition.CenterScreen,
+        .FormBorderStyle = System.Windows.Forms.FormBorderStyle.FixedDialog,
+        .MaximizeBox = False, .MinimizeBox = False,
+        .ShowInTaskbar = False,
+        .AutoScaleMode = System.Windows.Forms.AutoScaleMode.Dpi}
+End Function
+
+Private Function NovoRotulo(ByVal texto As String, ByVal x As Integer, ByVal y As Integer, ByVal largura As Integer) As System.Windows.Forms.Label
+    Return New System.Windows.Forms.Label() With {.Text = texto, .Left = x, .Top = y, .Width = largura, .Height = 20}
+End Function
+
+Private Function NovoCombo(ByVal itens As IEnumerable(Of String), ByVal selecionado As String,
+                           ByVal x As Integer, ByVal y As Integer, ByVal largura As Integer) As System.Windows.Forms.ComboBox
+    Dim cbo As New System.Windows.Forms.ComboBox() With {
+        .Left = x, .Top = y, .Width = largura,
+        .DropDownStyle = System.Windows.Forms.ComboBoxStyle.DropDownList}
+    For Each item As String In itens
+        cbo.Items.Add(item)
+    Next
+    Dim indice As Integer = cbo.Items.IndexOf(selecionado)
+    cbo.SelectedIndex = If(indice >= 0, indice, 0)
+    Return cbo
+End Function
+
+Private Function NovoResumo(ByVal x As Integer, ByVal y As Integer, ByVal largura As Integer, ByVal altura As Integer) As System.Windows.Forms.Label
+    Return New System.Windows.Forms.Label() With {
+        .Left = x, .Top = y, .Width = largura, .Height = altura,
+        .BorderStyle = System.Windows.Forms.BorderStyle.FixedSingle,
+        .Padding = New System.Windows.Forms.Padding(8)}
+End Function
+
+Private Function NovoErro(ByVal x As Integer, ByVal y As Integer, ByVal largura As Integer) As System.Windows.Forms.Label
+    Return New System.Windows.Forms.Label() With {
+        .Left = x, .Top = y, .Width = largura, .Height = 32}
+End Function
+
+Private Sub AdicionarBotoes(ByVal form As System.Windows.Forms.Form, ByVal y As Integer,
+                            ByRef btnGerar As System.Windows.Forms.Button)
+    btnGerar = New System.Windows.Forms.Button() With {
+        .Text = "Gerar", .Left = form.Width - 220, .Top = y, .Width = 95, .Height = 30,
+        .DialogResult = System.Windows.Forms.DialogResult.OK}
+    Dim btnCancelar As New System.Windows.Forms.Button() With {
+        .Text = "Cancelar", .Left = form.Width - 115, .Top = y, .Width = 95, .Height = 30,
+        .DialogResult = System.Windows.Forms.DialogResult.Cancel}
+    form.Controls.Add(btnGerar)
+    form.Controls.Add(btnCancelar)
+    form.AcceptButton = btnGerar
+    form.CancelButton = btnCancelar
+End Sub
+
+Private Function EscolherPasta(ByVal pastaInicial As String) As String
+    Try
+        Using dlg As New System.Windows.Forms.FolderBrowserDialog()
+            dlg.Description = "Escolha a pasta de saída"
+            dlg.ShowNewFolderButton = True
+            If Not String.IsNullOrWhiteSpace(pastaInicial) AndAlso System.IO.Directory.Exists(pastaInicial) Then
+                dlg.SelectedPath = pastaInicial
+            End If
+            If dlg.ShowDialog() = System.Windows.Forms.DialogResult.OK Then Return dlg.SelectedPath
+        End Using
+    Catch ex As Exception
+        Log("Aviso: nao foi possivel abrir dialogo de pasta: " & ex.Message)
+    End Try
+    Return ""
+End Function
+
+Private Function AdicionarSeletorPasta(ByVal form As System.Windows.Forms.Form,
+                                       ByVal preset As Dictionary(Of String, String),
+                                       ByVal xValor As Integer, ByVal y As Integer,
+                                       ByVal larguraValor As Integer) As System.Windows.Forms.TextBox
+    Dim txtPasta As New System.Windows.Forms.TextBox() With {
+        .Left = xValor, .Top = y, .Width = larguraValor, .ReadOnly = True,
+        .Text = PresetValor(preset, "pastaSaida", "")}
+    Dim btnPasta As New System.Windows.Forms.Button() With {
+        .Text = "Pasta...", .Left = xValor + larguraValor + 8, .Top = y - 2, .Width = 70, .Height = 25}
+    AddHandler btnPasta.Click, Sub()
+        Dim escolhida As String = EscolherPasta(txtPasta.Text)
+        If Not String.IsNullOrWhiteSpace(escolhida) Then txtPasta.Text = escolhida
+    End Sub
+    form.Controls.Add(NovoRotulo("Pasta de saída:", 15, y + 3, xValor - 20))
+    form.Controls.Add(txtPasta)
+    form.Controls.Add(btnPasta)
+    Return txtPasta
+End Function
+
+Private Sub OferecerRelatorioHTML(ByVal titulo As String,
+                                  ByVal parametros As List(Of KeyValuePair(Of String, String)),
+                                  ByVal arquivosCriados As IEnumerable(Of String),
+                                  ByVal arquivoBase As String)
+    Try
+        If MessageBox.Show("Gerar relatório HTML?", "Relatório", MessageBoxButtons.YesNo,
+                           MessageBoxIcon.Question) <> DialogResult.Yes Then Return
+        Dim caminhoHTML As String = System.IO.Path.ChangeExtension(arquivoBase, ".html")
+        Dim sb As New System.Text.StringBuilder()
+        sb.AppendLine("<!DOCTYPE html><html lang=""pt-BR""><head><meta charset=""utf-8"">")
+        sb.AppendLine("<title>" & System.Net.WebUtility.HtmlEncode(titulo) & "</title>")
+        sb.AppendLine("<style>body{font-family:Arial,sans-serif;margin:24px;color:#333}" &
+                      "h2{color:#0066cc;border-bottom:2px solid #0066cc;padding-bottom:8px}" &
+                      "table{border-collapse:collapse;width:100%;margin:12px 0}" &
+                      "th,td{border:1px solid #ccc;padding:8px;text-align:left}" &
+                      "th{background:#f0f0f0}</style></head><body>")
+        sb.AppendLine("<h2>" & System.Net.WebUtility.HtmlEncode(titulo) & "</h2>")
+        sb.AppendLine("<p>Gerado em: " & DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") & "</p>")
+        sb.AppendLine("<h3>Parâmetros</h3><table><tr><th>Parâmetro</th><th>Valor</th></tr>")
+        For Each par As KeyValuePair(Of String, String) In parametros
+            sb.AppendLine("<tr><td>" & System.Net.WebUtility.HtmlEncode(par.Key) & "</td><td>" &
+                          System.Net.WebUtility.HtmlEncode(par.Value) & "</td></tr>")
+        Next
+        sb.AppendLine("</table><h3>Arquivos criados</h3><table><tr><th>Arquivo</th><th>Caminho</th></tr>")
+        For Each arq As String In arquivosCriados
+            sb.AppendLine("<tr><td>" & System.Net.WebUtility.HtmlEncode(System.IO.Path.GetFileName(arq)) &
+                          "</td><td>" & System.Net.WebUtility.HtmlEncode(arq) & "</td></tr>")
+        Next
+        sb.AppendLine("</table></body></html>")
+        System.IO.File.WriteAllText(caminhoHTML, sb.ToString(), New System.Text.UTF8Encoding(False))
+        System.Diagnostics.Process.Start(caminhoHTML)
+    Catch ex As Exception
+        Log("Aviso: nao foi possivel gerar relatorio HTML: " & ex.Message)
+    End Try
+End Sub
+
+Private Function MostrarMenuPrincipal() As Integer
+    Using form As System.Windows.Forms.Form = NovoFormulario("Gerador de Canaletas, Trilhos DIN e Quadros", 440, 300)
+        Dim escolha As Integer = 0
+        Dim btnCanaleta As New System.Windows.Forms.Button() With {
+            .Text = "1 - Criar Canaleta (Corpo + Tampa + Montagem)",
+            .Left = 25, .Top = 25, .Width = 375, .Height = 42}
+        Dim btnTrilho As New System.Windows.Forms.Button() With {
+            .Text = "2 - Criar Trilho DIN (.ipt)",
+            .Left = 25, .Top = 80, .Width = 375, .Height = 42}
+        Dim btnQuadro As New System.Windows.Forms.Button() With {
+            .Text = "3 - Criar Quadro Elétrico Completo (.iam)",
+            .Left = 25, .Top = 135, .Width = 375, .Height = 42}
+        Dim btnCancelar As New System.Windows.Forms.Button() With {
+            .Text = "Cancelar", .Left = 305, .Top = 200, .Width = 95, .Height = 30,
+            .DialogResult = System.Windows.Forms.DialogResult.Cancel}
+        AddHandler btnCanaleta.Click, Sub()
+            escolha = 1
+            form.DialogResult = System.Windows.Forms.DialogResult.OK
+            form.Close()
+        End Sub
+        AddHandler btnTrilho.Click, Sub()
+            escolha = 2
+            form.DialogResult = System.Windows.Forms.DialogResult.OK
+            form.Close()
+        End Sub
+        AddHandler btnQuadro.Click, Sub()
+            escolha = 3
+            form.DialogResult = System.Windows.Forms.DialogResult.OK
+            form.Close()
+        End Sub
+        form.Controls.AddRange({btnCanaleta, btnTrilho, btnQuadro, btnCancelar})
+        form.CancelButton = btnCancelar
+        If form.ShowDialog() <> System.Windows.Forms.DialogResult.OK Then Return 0
+        Return escolha
+    End Using
+End Function
+
+Private Function MostrarDialogoCanaleta(ByRef etiqueta As String, ByRef tipoRasgo As String,
+                                        ByRef cortar45 As Boolean, ByRef tipoCorte90 As String,
+                                        ByRef comprimentoMM As Double, ByRef pastaSaida As String) As Boolean
+    Dim preset As Dictionary(Of String, String) = LerPreset()
+    Using form As System.Windows.Forms.Form = NovoFormulario("Criar Canaleta — Inventor 2024", 480, 465)
+        Dim cboCan As System.Windows.Forms.ComboBox = NovoCombo(
+            TamanhosCanaletaSuportados(), PresetValor(preset, "canaleta", "50x50"), 130, 17, 160)
+        Dim cboRas As System.Windows.Forms.ComboBox = NovoCombo(
+            {"Fechado", "Aberto", "Sem rasgos"}, PresetValor(preset, "rasgo", "Fechado"), 130, 52, 160)
+        Dim rb45 As New System.Windows.Forms.RadioButton() With {.Text = "45°", .Left = 130, .Top = 87, .Width = 60}
+        Dim rb90 As New System.Windows.Forms.RadioButton() With {.Text = "90°", .Left = 195, .Top = 87, .Width = 60}
+        Dim rbNenhum As New System.Windows.Forms.RadioButton() With {.Text = "Nenhum", .Left = 260, .Top = 87, .Width = 90}
+        Select Case PresetValor(preset, "corte", "Nenhum")
+            Case "45" : rb45.Checked = True
+            Case "90" : rb90.Checked = True
+            Case Else : rbNenhum.Checked = True
+        End Select
+        Dim lblT90 As System.Windows.Forms.Label = NovoRotulo("Tipo 90°:", 130, 120, 70)
+        Dim cbo90 As System.Windows.Forms.ComboBox = NovoCombo(
+            {"Superior", "Inferior", "Duplo"}, PresetValor(preset, "corte90", "Superior"), 205, 117, 125)
+        Dim txtComp As New System.Windows.Forms.TextBox() With {
+            .Left = 130, .Top = 152, .Width = 110, .Text = PresetValor(preset, "comprimentoCanaleta", "500")}
+        Dim lblResumo As System.Windows.Forms.Label = NovoResumo(15, 240, 435, 70)
+        Dim lblErro As System.Windows.Forms.Label = NovoErro(15, 317, 435)
+        Dim btnGerar As System.Windows.Forms.Button = Nothing
+
+        form.Controls.AddRange({NovoRotulo("Canaleta:", 15, 20, 110), cboCan,
+                                NovoRotulo("Rasgo:", 15, 55, 110), cboRas,
+                                NovoRotulo("Corte:", 15, 90, 110), rb45, rb90, rbNenhum,
+                                lblT90, cbo90,
+                                NovoRotulo("Comprimento:", 15, 155, 110), txtComp,
+                                NovoRotulo("mm (50–10000)", 245, 155, 120),
+                                lblResumo, lblErro})
+        AdicionarBotoes(form, 365, btnGerar)
+        Dim txtPasta As System.Windows.Forms.TextBox = AdicionarSeletorPasta(form, preset, 130, 192, 230)
+
+        Dim atualizar As Action = Sub()
+            cbo90.Enabled = rb90.Checked
+            lblT90.Enabled = rb90.Checked
+            Dim comp As Double, erro As String = ""
+            Dim ok As Boolean = TentarParseNumero(txtComp.Text, COMPRIMENTO_MIN_MM, COMPRIMENTO_MAX_MM, comp, erro)
+            Dim largCm As Double, altCm As Double
+            If ok AndAlso ObterDimensoesCanaleta(CStr(cboCan.SelectedItem), largCm, altCm) Then
+                If rb45.Checked AndAlso comp <= 2.0 * largCm * 10.0 + 10.0 Then
+                    ok = False
+                    erro = "Para 45° nesta canaleta, informe mais de " & (FormatarMM(2.0 * largCm * 10.0 + 10.0)) & " mm."
+                ElseIf rb90.Checked AndAlso comp <= 2.0 * ENCAIXE_PROFUNDIDADE_CM * 10.0 Then
+                    ok = False
+                    erro = "Para 90°, informe mais de " & (FormatarMM(2.0 * ENCAIXE_PROFUNDIDADE_CM * 10.0)) & " mm."
+                End If
+            End If
+            Dim corte As String = If(rb45.Checked, "45°", If(rb90.Checked, "90° " & CStr(cbo90.SelectedItem), "Nenhum"))
+            lblResumo.Text = "Canaleta " & (cboCan.SelectedItem) & " · Rasgo " & (cboRas.SelectedItem) & vbCrLf &
+                             "Corte " & (corte) & " · Comprimento " & (txtComp.Text) & " mm"
+            lblErro.Text = If(erro = "", "", "Erro: " & erro)
+            btnGerar.Enabled = ok
+        End Sub
+        AddHandler cboCan.SelectedIndexChanged, Sub() atualizar()
+        AddHandler cboRas.SelectedIndexChanged, Sub() atualizar()
+        AddHandler rb45.CheckedChanged, Sub() atualizar()
+        AddHandler rb90.CheckedChanged, Sub() atualizar()
+        AddHandler rbNenhum.CheckedChanged, Sub() atualizar()
+        AddHandler cbo90.SelectedIndexChanged, Sub() atualizar()
+        AddHandler txtComp.TextChanged, Sub() atualizar()
+        atualizar()
+
+        If form.ShowDialog() <> System.Windows.Forms.DialogResult.OK Then Return False
+        etiqueta = CStr(cboCan.SelectedItem)
+        tipoRasgo = CStr(cboRas.SelectedItem)
+        cortar45 = rb45.Checked
+        tipoCorte90 = If(rb90.Checked, CStr(cbo90.SelectedItem), "Nenhum")
+        Dim erroFinal As String = ""
+        If Not TentarParseNumero(txtComp.Text, COMPRIMENTO_MIN_MM, COMPRIMENTO_MAX_MM, comprimentoMM, erroFinal) Then Return False
+        pastaSaida = txtPasta.Text.Trim()
+        SalvarPreset(New Dictionary(Of String, String) From {
+            {"canaleta", etiqueta}, {"rasgo", tipoRasgo},
+            {"corte", If(rb45.Checked, "45", If(rb90.Checked, "90", "Nenhum"))},
+            {"corte90", If(rb90.Checked, tipoCorte90, PresetValor(preset, "corte90", "Superior"))},
+            {"comprimentoCanaleta", txtComp.Text.Trim()}, {"pastaSaida", txtPasta.Text.Trim()}})
+        Return True
+    End Using
+End Function
+
+Private Function MostrarDialogoTrilho(ByRef etiqueta As String, ByRef tipoFuro As String,
+                                      ByRef comprimentoMM As Double, ByRef pastaSaida As String) As Boolean
+    Dim preset As Dictionary(Of String, String) = LerPreset()
+    Using form As System.Windows.Forms.Form = NovoFormulario("Criar Trilho DIN — Inventor 2024", 480, 375)
+        Dim cboTri As System.Windows.Forms.ComboBox = NovoCombo(
+            ModelosTrilhoSuportados(), PresetValor(preset, "trilho", "35x7.5"), 130, 17, 160)
+        Dim rotulos As New List(Of String) From {
+            "Extremos (entalhes abertos nas pontas)", "Passo 25 mm", "Passo 50 mm", "Sem furação"}
+        Dim codigoParaRotulo As New Dictionary(Of String, String) From {
+            {"Extremos", rotulos(0)}, {"Passo 25 mm", rotulos(1)},
+            {"Passo 50 mm", rotulos(2)}, {"Sem furação", rotulos(3)}}
+        Dim rotuloPadrao As String = rotulos(1)
+        codigoParaRotulo.TryGetValue(PresetValor(preset, "furacao", "Passo 25 mm"), rotuloPadrao)
+        Dim cboFuro As System.Windows.Forms.ComboBox = NovoCombo(rotulos, rotuloPadrao, 130, 52, 280)
+        Dim txtComp As New System.Windows.Forms.TextBox() With {
+            .Left = 130, .Top = 92, .Width = 110, .Text = PresetValor(preset, "comprimentoTrilho", "500")}
+        Dim lblResumo As System.Windows.Forms.Label = NovoResumo(15, 175, 435, 55)
+        Dim lblErro As System.Windows.Forms.Label = NovoErro(15, 237, 435)
+        Dim btnGerar As System.Windows.Forms.Button = Nothing
+
+        form.Controls.AddRange({NovoRotulo("Trilho DIN:", 15, 20, 110), cboTri,
+                                NovoRotulo("Furação:", 15, 55, 110), cboFuro,
+                                NovoRotulo("Comprimento:", 15, 95, 110), txtComp,
+                                NovoRotulo("mm (50–10000)", 245, 95, 120),
+                                lblResumo, lblErro})
+        AdicionarBotoes(form, 280, btnGerar)
+        Dim txtPasta As System.Windows.Forms.TextBox = AdicionarSeletorPasta(form, preset, 130, 132, 230)
+
+        Dim atualizar As Action = Sub()
+            Dim comp As Double, erro As String = ""
+            Dim ok As Boolean = TentarParseNumero(txtComp.Text, COMPRIMENTO_MIN_MM, COMPRIMENTO_MAX_MM, comp, erro)
+            lblResumo.Text = "Trilho DIN " & (cboTri.SelectedItem) & " · " & (cboFuro.SelectedItem) & vbCrLf &
+                             "Comprimento " & (txtComp.Text) & " mm"
+            lblErro.Text = If(erro = "", "", "Erro: " & erro)
+            btnGerar.Enabled = ok
+        End Sub
+        AddHandler cboTri.SelectedIndexChanged, Sub() atualizar()
+        AddHandler cboFuro.SelectedIndexChanged, Sub() atualizar()
+        AddHandler txtComp.TextChanged, Sub() atualizar()
+        atualizar()
+
+        If form.ShowDialog() <> System.Windows.Forms.DialogResult.OK Then Return False
+        etiqueta = CStr(cboTri.SelectedItem)
+        tipoFuro = If(CStr(cboFuro.SelectedItem) = rotulos(0), "Extremos", CStr(cboFuro.SelectedItem))
+        Dim erroFinal As String = ""
+        If Not TentarParseNumero(txtComp.Text, COMPRIMENTO_MIN_MM, COMPRIMENTO_MAX_MM, comprimentoMM, erroFinal) Then Return False
+        pastaSaida = txtPasta.Text.Trim()
+        SalvarPreset(New Dictionary(Of String, String) From {
+            {"trilho", etiqueta}, {"furacao", tipoFuro},
+            {"comprimentoTrilho", txtComp.Text.Trim()}, {"pastaSaida", txtPasta.Text.Trim()}})
+        Return True
+    End Using
+End Function
+
+Private Function MostrarDialogoQuadro(ByRef etiquetaCanaleta As String, ByRef tipoRasgo As String,
+                                      ByRef etiquetaTrilho As String, ByRef tipoFuroTrilho As String,
+                                      ByRef larguraMM As Double, ByRef alturaMM As Double,
+                                      ByRef niveis As Integer, ByRef moldura As String, ByRef pastaSaida As String) As Boolean
+    Dim preset As Dictionary(Of String, String) = LerPreset()
+    Using form As System.Windows.Forms.Form = NovoFormulario("Criar Quadro Elétrico — Inventor 2024", 520, 620)
+        Dim cboCan As System.Windows.Forms.ComboBox = NovoCombo(
+            TamanhosCanaletaSuportados(), PresetValor(preset, "canaleta", "50x50"), 150, 17, 160)
+        Dim cboRas As System.Windows.Forms.ComboBox = NovoCombo(
+            {"Fechado", "Aberto", "Sem rasgos"}, PresetValor(preset, "rasgo", "Fechado"), 150, 52, 160)
+        Dim cboTri As System.Windows.Forms.ComboBox = NovoCombo(
+            ModelosTrilhoSuportados(), PresetValor(preset, "trilho", "35x7.5"), 150, 87, 160)
+        Dim rotulos As New List(Of String) From {
+            "Extremos (entalhes abertos nas pontas)", "Passo 25 mm", "Passo 50 mm", "Sem furação"}
+        Dim codigoParaRotulo As New Dictionary(Of String, String) From {
+            {"Extremos", rotulos(0)}, {"Passo 25 mm", rotulos(1)},
+            {"Passo 50 mm", rotulos(2)}, {"Sem furação", rotulos(3)}}
+        Dim rotuloPadrao As String = rotulos(1)
+        codigoParaRotulo.TryGetValue(PresetValor(preset, "furacao", "Passo 25 mm"), rotuloPadrao)
+        Dim cboFuro As System.Windows.Forms.ComboBox = NovoCombo(rotulos, rotuloPadrao, 150, 122, 280)
+        Dim rbMold45 As New System.Windows.Forms.RadioButton() With {.Text = "45° esquadro", .Left = 150, .Top = 157, .Width = 115}
+        Dim rbMold90H As New System.Windows.Forms.RadioButton() With {.Text = "90° horiz. por cima", .Left = 270, .Top = 157, .Width = 140}
+        Dim rbMold90V As New System.Windows.Forms.RadioButton() With {.Text = "90° vert. por cima", .Left = 150, .Top = 182, .Width = 140}
+        Select Case PresetValor(preset, "quadroMoldura", "45")
+            Case "90H" : rbMold90H.Checked = True
+            Case "90V" : rbMold90V.Checked = True
+            Case Else : rbMold45.Checked = True
+        End Select
+        Dim txtLarg As New System.Windows.Forms.TextBox() With {
+            .Left = 150, .Top = 222, .Width = 110, .Text = PresetValor(preset, "quadroLargura", "600")}
+        Dim txtAlt As New System.Windows.Forms.TextBox() With {
+            .Left = 150, .Top = 257, .Width = 110, .Text = PresetValor(preset, "quadroAltura", "800")}
+        Dim numNiveis As New System.Windows.Forms.NumericUpDown() With {
+            .Left = 150, .Top = 292, .Width = 70, .Minimum = 1, .Maximum = 20, .Value = 2}
+        Dim niveisPreset As Integer
+        If Integer.TryParse(PresetValor(preset, "quadroNiveis", "2"), niveisPreset) Then
+            numNiveis.Value = System.Math.Max(1, System.Math.Min(20, niveisPreset))
+        End If
+        Dim lblResumo As System.Windows.Forms.Label = NovoResumo(15, 375, 475, 80)
+        Dim lblErro As System.Windows.Forms.Label = NovoErro(15, 462, 475)
+        Dim btnGerar As System.Windows.Forms.Button = Nothing
+
+        form.Controls.AddRange({NovoRotulo("Canaleta:", 15, 20, 130), cboCan,
+                                NovoRotulo("Rasgo:", 15, 55, 130), cboRas,
+                                NovoRotulo("Trilho DIN:", 15, 90, 130), cboTri,
+                                NovoRotulo("Furação trilho:", 15, 125, 130), cboFuro,
+                                NovoRotulo("Moldura:", 15, 160, 130), rbMold45, rbMold90H, rbMold90V,
+                                NovoRotulo("Largura:", 15, 225, 130), txtLarg,
+                                NovoRotulo("mm (500–10000)", 265, 225, 130),
+                                NovoRotulo("Altura:", 15, 260, 130), txtAlt,
+                                NovoRotulo("mm (500–10000)", 265, 260, 130),
+                                NovoRotulo("Níveis:", 15, 295, 130), numNiveis,
+                                lblResumo, lblErro})
+        AdicionarBotoes(form, 510, btnGerar)
+        Dim txtPasta As System.Windows.Forms.TextBox = AdicionarSeletorPasta(form, preset, 150, 332, 250)
+
+        Dim atualizar As Action = Sub()
+            Dim larg As Double, alt As Double, erro As String = ""
+            Dim ok As Boolean = TentarParseNumero(txtLarg.Text, QUADRO_MIN_MM, COMPRIMENTO_MAX_MM, larg, erro)
+            If ok Then ok = TentarParseNumero(txtAlt.Text, QUADRO_MIN_MM, COMPRIMENTO_MAX_MM, alt, erro)
+            Dim canaletaX As Double, canaletaY As Double, trilhoLarg As Double, trilhoAlt As Double
+            If ok AndAlso ObterDimensoesCanaleta(CStr(cboCan.SelectedItem), canaletaX, canaletaY) AndAlso
+               ObterDimensoesTrilho(CStr(cboTri.SelectedItem), trilhoLarg, trilhoAlt) Then
+                Dim longIntMM As Double = larg - 2.0 * canaletaX * 10.0
+                Dim espacoLivreCm As Double = (alt / 10.0 - (CInt(numNiveis.Value) + 1) * canaletaX) / CInt(numNiveis.Value)
+                If longIntMM < COMPRIMENTO_MIN_MM Then
+                    ok = False
+                    erro = "Largura pequena para esta canaleta. Mínimo: " & (FormatarMM(2.0 * canaletaX * 10.0 + COMPRIMENTO_MIN_MM)) & " mm."
+                ElseIf espacoLivreCm < trilhoLarg + 1.0 Then
+                    ok = False
+                    Dim alturaMinMM As Double = ((CInt(numNiveis.Value) + 1) * canaletaX +
+                                                 CInt(numNiveis.Value) * (trilhoLarg + 1.0)) * 10.0
+                    erro = "Altura não comporta " & (CInt(numNiveis.Value)) & " níveis. Mínimo: " & (FormatarMM(alturaMinMM)) & " mm."
+                End If
+            End If
+            lblResumo.Text = "Quadro " & (txtLarg.Text) & " x " & (txtAlt.Text) & " mm · " & (CInt(numNiveis.Value)) & " níveis" & vbCrLf &
+                             "Canaleta " & (cboCan.SelectedItem) & " (" & (cboRas.SelectedItem) & ") · Trilho " & (cboTri.SelectedItem) & " (" & (cboFuro.SelectedItem) & ")" & vbCrLf &
+                             "Moldura externa: " & If(rbMold45.Checked, "45° esquadro", If(rbMold90H.Checked, "90° horizontais por cima", "90° verticais por cima")) & " · Internas: retas"
+            lblErro.Text = If(erro = "", "", "Erro: " & erro)
+            btnGerar.Enabled = ok
+        End Sub
+        AddHandler cboCan.SelectedIndexChanged, Sub() atualizar()
+        AddHandler cboRas.SelectedIndexChanged, Sub() atualizar()
+        AddHandler cboTri.SelectedIndexChanged, Sub() atualizar()
+        AddHandler cboFuro.SelectedIndexChanged, Sub() atualizar()
+        AddHandler rbMold45.CheckedChanged, Sub() atualizar()
+        AddHandler rbMold90H.CheckedChanged, Sub() atualizar()
+        AddHandler rbMold90V.CheckedChanged, Sub() atualizar()
+        AddHandler txtLarg.TextChanged, Sub() atualizar()
+        AddHandler txtAlt.TextChanged, Sub() atualizar()
+        AddHandler numNiveis.ValueChanged, Sub() atualizar()
+        atualizar()
+
+        If form.ShowDialog() <> System.Windows.Forms.DialogResult.OK Then Return False
+        etiquetaCanaleta = CStr(cboCan.SelectedItem)
+        tipoRasgo = CStr(cboRas.SelectedItem)
+        etiquetaTrilho = CStr(cboTri.SelectedItem)
+        tipoFuroTrilho = If(CStr(cboFuro.SelectedItem) = rotulos(0), "Extremos", CStr(cboFuro.SelectedItem))
+        niveis = CInt(numNiveis.Value)
+        moldura = If(rbMold45.Checked, "45", If(rbMold90H.Checked, "90H", "90V"))
+        Dim erroFinal As String = ""
+        If Not TentarParseNumero(txtLarg.Text, QUADRO_MIN_MM, COMPRIMENTO_MAX_MM, larguraMM, erroFinal) Then Return False
+        If Not TentarParseNumero(txtAlt.Text, QUADRO_MIN_MM, COMPRIMENTO_MAX_MM, alturaMM, erroFinal) Then Return False
+        pastaSaida = txtPasta.Text.Trim()
+        SalvarPreset(New Dictionary(Of String, String) From {
+            {"canaleta", etiquetaCanaleta}, {"rasgo", tipoRasgo},
+            {"trilho", etiquetaTrilho}, {"furacao", tipoFuroTrilho},
+            {"quadroLargura", txtLarg.Text.Trim()}, {"quadroAltura", txtAlt.Text.Trim()},
+            {"quadroNiveis", niveis.ToString(CultureInfo.InvariantCulture)},
+            {"quadroMoldura", moldura}, {"pastaSaida", txtPasta.Text.Trim()}})
+        Return True
+    End Using
+End Function
+
+Private Function TamanhosCanaletaSuportados() As List(Of String)
+    Return New List(Of String) From {
+        "30x30", "30x40", "30x50", "30x60",
+        "40x30", "40x40", "40x50", "40x60",
+        "50x30", "50x40", "50x50", "50x60", "50x75", "50x100",
+        "60x30", "60x40", "60x50", "60x60", "60x75", "60x100",
+        "75x40", "75x50", "75x60", "75x75", "75x100",
+        "100x50", "100x60", "100x75", "100x100", "100x125"
+    }
+End Function
+
+Private Function ObterDimensoesCanaleta(ByVal etiqueta As String, ByRef canaletaX As Double, ByRef canaletaY As Double) As Boolean
+    If etiqueta Is Nothing OrElse Not TamanhosCanaletaSuportados().Contains(etiqueta.Trim().ToLowerInvariant().Replace(" ", "")) Then Return False
+    Return TentarLerEtiqueta(etiqueta, canaletaX, canaletaY)
+End Function
+
+' Le etiquetas no formato "LarguraxAltura" em mm e devolve cm.
+' Fonte unica de verdade: a propria etiqueta da lista de selecao.
+Private Function TentarLerEtiqueta(ByVal etiqueta As String, ByRef larguraCm As Double, ByRef alturaCm As Double) As Boolean
+    larguraCm = 0.0
+    alturaCm = 0.0
+    If String.IsNullOrWhiteSpace(etiqueta) Then Return False
+    Dim partes() As String = etiqueta.Trim().ToLowerInvariant().Replace(" ", "").Split("x"c)
+    If partes.Length <> 2 Then Return False
+    Dim largMM As Double, altMM As Double
+    If Not Double.TryParse(partes(0).Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, largMM) Then Return False
+    If Not Double.TryParse(partes(1).Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, altMM) Then Return False
+    If Double.IsNaN(largMM) OrElse Double.IsNaN(altMM) OrElse Double.IsInfinity(largMM) OrElse Double.IsInfinity(altMM) Then Return False
+    If largMM <= 0 OrElse altMM <= 0 Then Return False
+    larguraCm = largMM / 10.0
+    alturaCm = altMM / 10.0
+    Return True
+End Function
+
+Private Function NormalizarTipoCorte90(ByVal valor As String) As String
+    If String.IsNullOrWhiteSpace(valor) Then Return "Nenhum"
+    Select Case valor.Trim()
+        Case "Nenhum", "Nenhum (junção reta)"
+            Return "Nenhum"
+        Case "Superior", "Superior (encaixe por cima)"
+            Return "Superior"
+        Case "Inferior", "Inferior (encaixe por baixo)"
+            Return "Inferior"
+        Case "Duplo", "Duplo (superior + inferior)"
+            Return "Duplo"
+        Case Else
+            Throw New ArgumentException("Tipo de corte 90° desconhecido: " & valor)
+    End Select
+End Function
+
+Private Function ModelosTrilhoSuportados() As List(Of String)
+    Return New List(Of String) From {"35x7.5", "35x15", "15x5.5", "32x15"}
+End Function
+
+Private Function ObterDimensoesTrilho(ByVal etiqueta As String, ByRef larguraCm As Double, ByRef alturaCm As Double) As Boolean
+    If etiqueta Is Nothing OrElse Not ModelosTrilhoSuportados().Contains(etiqueta.Trim().ToLowerInvariant().Replace(" ", "")) Then Return False
+    Return TentarLerEtiqueta(etiqueta, larguraCm, alturaCm)
+End Function
+
+Private Function NormalizarTextoNumero(ByVal texto As String) As String
+    Dim t As String = texto.Trim()
+    ' O ultimo separador e o decimal; o outro, se houver, e milhar.
+    ' "1.000,5" -> "1000.5" ; "1,000.5" -> "1000.5" ; "500,5"/"500.5" -> "500.5"
+    Dim ultimoPonto As Integer = t.LastIndexOf("."c)
+    Dim ultimaVirgula As Integer = t.LastIndexOf(","c)
+    If ultimoPonto >= 0 AndAlso ultimaVirgula >= 0 Then
+        If ultimaVirgula > ultimoPonto Then
+            t = t.Replace(".", "").Replace(",", ".")
+        Else
+            t = t.Replace(",", "")
+        End If
+    ElseIf ultimaVirgula >= 0 Then
+        t = t.Replace(",", ".")
+    End If
+    Return t
+End Function
+
+Private Const COMPRIMENTO_ALERTA_MM As Double = 3000.0
+
+Private Function ConfirmarComprimentoGrande(ByVal comprimentoMM As Double) As Boolean
+    If comprimentoMM <= COMPRIMENTO_ALERTA_MM Then Return True
+    Return MessageBox.Show(
+        "Comprimento de " & (FormatarMM(comprimentoMM)) & " mm gera um padrão com centenas de ocorrências e pode demorar. Continuar?",
+        "Comprimento grande", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) = DialogResult.Yes
+End Function
+
+' Sufixo seguro para nome de arquivo: sem espacos nem acentos.
+Private Function SufixoArquivo(ByVal texto As String) As String
+    Dim t As String = texto.Replace(" ", "")
+    Dim comAcento As String = "áàâãäéèêëíìîïóòôõöúùûüçÁÀÂÃÄÉÈÊËÍÌÎÏÓÒÔÕÖÚÙÛÜÇ"
+    Dim semAcento As String = "aaaaaeeeeiiiiooooouuuucAAAAAEEEEIIIIOOOOOUUUUC"
+    For i As Integer = 0 To comAcento.Length - 1
+        t = t.Replace(comAcento(i), semAcento(i))
+    Next
+    Return t
+End Function
+
+Private Function SufixoCorte(ByVal cortar45 As Boolean, ByVal tipoCorte90 As String) As String
+    If cortar45 Then Return "45"
+    If tipoCorte90 = "Nenhum" Then Return "Reto"
+    Return "90" & tipoCorte90
+End Function
+
+' Formata mm para nome de arquivo/mensagem sem virgula decimal nem zeros a toa.
+Private Function FormatarMM(ByVal valorMM As Double) As String
+    Return valorMM.ToString("0.###", CultureInfo.InvariantCulture)
+End Function
+
+' Avisa antes de sobrescrever arquivos existentes ou fechar documentos
+' abertos com alteracoes nao salvas. Retorna False se o usuario cancelar.
+Private Function ConfirmarArquivosSaida(ByVal caminhos As IEnumerable(Of String)) As Boolean
+    Dim existentes As New List(Of String)
+    Dim abertosSujos As New List(Of String)
+    Dim referenciados As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+    Dim problemas As New List(Of String)
+    Dim vistos As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+    Dim conjuntoSaida As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+
+    For Each caminho As String In caminhos
+        If Not String.IsNullOrWhiteSpace(caminho) Then
+            Try
+                conjuntoSaida.Add(System.IO.Path.GetFullPath(caminho))
+            Catch
+            End Try
+        End If
+    Next
+
+    Dim docsAbertos As New List(Of Inventor.Document)
+    For Each oDocAberto As Inventor.Document In ThisApplication.Documents
+        docsAbertos.Add(oDocAberto)
+    Next
+
+    For Each caminho As String In caminhos
+        If String.IsNullOrWhiteSpace(caminho) Then Continue For
+        Dim completo As String
+        Try
+            completo = System.IO.Path.GetFullPath(caminho)
+        Catch ex As Exception
+            MessageBox.Show("Caminho de saída inválido: " & caminho & vbCrLf & ex.Message,
+                            "Confirmar sobrescrita", MessageBoxButtons.OK, MessageBoxIcon.Error)
+            Return False
+        End Try
+        If Not vistos.Add(completo) Then Continue For
+
+        If completo.Length > 240 Then
+            problemas.Add("Caminho muito longo (" & completo.Length & " caracteres): " & completo)
+        End If
+        If System.IO.Directory.Exists(completo) Then
+            problemas.Add("Existe uma pasta com o nome do arquivo: " & completo)
+        End If
+        If System.IO.File.Exists(completo) Then
+            existentes.Add(System.IO.Path.GetFileName(completo))
+            Try
+                If (System.IO.File.GetAttributes(completo) And System.IO.FileAttributes.ReadOnly) <> 0 Then
+                    problemas.Add("Arquivo somente leitura: " & completo)
+                End If
+            Catch
+            End Try
+        End If
+
+        For Each oDoc As Inventor.Document In docsAbertos
+            Try
+                If String.Equals(oDoc.FullFileName, completo, StringComparison.OrdinalIgnoreCase) Then
+                    If oDoc.Dirty Then abertosSujos.Add(System.IO.Path.GetFileName(completo))
+                    For Each oRef As Inventor.Document In oDoc.ReferencingDocuments
+                        Try
+                            If Not conjuntoSaida.Contains(oRef.FullFileName) Then
+                                referenciados.Add(System.IO.Path.GetFileName(completo) & " <- " & System.IO.Path.GetFileName(oRef.FullFileName))
+                            End If
+                        Catch
+                        End Try
+                    Next
+                End If
+            Catch
+            End Try
+        Next
+    Next
+
+    If problemas.Count > 0 Then
+        MessageBox.Show("Não é possível gerar:" & vbCrLf & String.Join(vbCrLf, problemas),
+                        "Confirmar sobrescrita", MessageBoxButtons.OK, MessageBoxIcon.Error)
+        Return False
+    End If
+
+    If existentes.Count = 0 AndAlso abertosSujos.Count = 0 AndAlso referenciados.Count = 0 Then Return True
+
+    Dim texto As String = ""
+    If existentes.Count > 0 Then
+        texto &= "Estes arquivos já existem e serão sobrescritos:" & vbCrLf &
+                 String.Join(vbCrLf, existentes) & vbCrLf & vbCrLf
+    End If
+    If abertosSujos.Count > 0 Then
+        texto &= "Estes documentos estão abertos com alterações não salvas e serão fechados sem salvar:" & vbCrLf &
+                 String.Join(vbCrLf, abertosSujos) & vbCrLf & vbCrLf
+    End If
+    If referenciados.Count > 0 Then
+        texto &= "ATENÇÃO: outras montagens abertas referenciam estes arquivos e passarão a enxergar a geometria nova:" & vbCrLf &
+                 String.Join(vbCrLf, referenciados) & vbCrLf & vbCrLf
+    End If
+    texto &= "Deseja continuar?"
+
+    Return MessageBox.Show(texto, "Confirmar sobrescrita", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) = DialogResult.Yes
+End Function
+
+'====================================================================================================
+' HELPERS INVENTOR 2024
+'====================================================================================================
+Private Function CaminhoBaseSaida(Optional ByVal pastaEscolhida As String = "") As String
+    ' Prefere o workspace do projeto ativo (referencias relativas ao projeto);
+    ' senao, Documentos\Inventor.
+    Dim sSaida As String = ""
+    If Not String.IsNullOrWhiteSpace(pastaEscolhida) AndAlso System.IO.Directory.Exists(pastaEscolhida) Then
+        sSaida = pastaEscolhida
+    End If
+    Try
+        Dim ws As String = ThisApplication.DesignProjectManager.ActiveDesignProject.WorkspacePath
+        If String.IsNullOrEmpty(sSaida) AndAlso Not String.IsNullOrWhiteSpace(ws) AndAlso System.IO.Directory.Exists(ws) Then
+            sSaida = System.IO.Path.Combine(ws, "GeradorCanaletas")
+        End If
+    Catch
+    End Try
+
+    If String.IsNullOrEmpty(sSaida) Then
+        Dim sDocumentos As String = System.Environment.GetFolderPath(System.Environment.SpecialFolder.MyDocuments)
+        If String.IsNullOrWhiteSpace(sDocumentos) Then
+            sDocumentos = System.Environment.GetFolderPath(System.Environment.SpecialFolder.UserProfile)
+        End If
+        If String.IsNullOrWhiteSpace(sDocumentos) Then
+            Throw New Exception("Não foi possível determinar a pasta de saída (workspace do projeto e Documentos indisponíveis).")
+        End If
+        sSaida = System.IO.Path.Combine(sDocumentos, "Inventor")
+    End If
+
+    If Not System.IO.Directory.Exists(sSaida) Then
+        System.IO.Directory.CreateDirectory(sSaida)
+    End If
+    Return sSaida
+End Function
+
+Private Sub Log(msg As String)
+    Try
+        Dim caminho As String = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "gerador_canaletas.log")
+        Dim info As New System.IO.FileInfo(caminho)
+        If info.Exists AndAlso info.Length > 1024 * 1024 Then
+            If System.IO.File.Exists(caminho & ".old") Then System.IO.File.Delete(caminho & ".old")
+            System.IO.File.Move(caminho, caminho & ".old")
+        End If
+        System.IO.File.AppendAllText(caminho,
+            (DateTime.Now).ToString("yyyy-MM-dd HH:mm:ss") & " - " & (msg) & (vbCrLf),
+            New System.Text.UTF8Encoding(False))
+    Catch
+        ' Silencioso — log não deve interromper o fluxo
+    End Try
+End Sub
+
+Private Function ChaveDocumento(oDoc As Inventor.Document) As String
+    Try
+        If Not String.IsNullOrEmpty(oDoc.InternalName) Then Return "id:" & oDoc.InternalName
+    Catch
+    End Try
+    Try
+        If Not String.IsNullOrEmpty(oDoc.FullFileName) Then Return "arquivo:" & oDoc.FullFileName
+    Catch
+    End Try
+    Return "documento:" & System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(oDoc).ToString(CultureInfo.InvariantCulture)
+End Function
+
+Private Function ExecutarComSilentOperacao(acao As Action, mensagemErro As String,
+                                           Optional arquivosSaida As IEnumerable(Of String) = Nothing) As Boolean
+    Dim silentAnterior As Boolean = ThisApplication.SilentOperation
+    Dim screenAnterior As Boolean = ThisApplication.ScreenUpdating
+    Dim documentosAntes As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+    For Each oDoc As Inventor.Document In ThisApplication.Documents
+        documentosAntes.Add(ChaveDocumento(oDoc))
+    Next
+
+    ' Backup dos arquivos de saida existentes, para restaurar se algo falhar
+    ' no meio (geracao atomica do ponto de vista do conjunto).
+    Dim pastaBackup As String = ""
+    Dim existiamAntes As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+    Dim listaSaida As New List(Of String)
+    If arquivosSaida IsNot Nothing Then
+        For Each caminho As String In arquivosSaida
+            If String.IsNullOrWhiteSpace(caminho) Then Continue For
+            Try
+                Dim completo As String = System.IO.Path.GetFullPath(caminho)
+                If Not listaSaida.Contains(completo) Then listaSaida.Add(completo)
+            Catch ex As Exception
+                Log("Aviso: caminho de saída inválido ignorado no backup: " & caminho & " (" & ex.Message & ")")
+            End Try
+        Next
+    End If
+    If listaSaida.Count > 0 Then
+        pastaBackup = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
+                                             "gerador_backup_" & System.Guid.NewGuid().ToString("N"))
+        Try
+            System.IO.Directory.CreateDirectory(pastaBackup)
+            For Each completo As String In listaSaida
+                If System.IO.File.Exists(completo) Then
+                    existiamAntes.Add(completo)
+                    Dim destino As String = System.IO.Path.Combine(pastaBackup, System.IO.Path.GetFileName(completo))
+                    System.IO.File.Copy(completo, destino, True)
+                    If Not System.IO.File.Exists(destino) Then
+                        Throw New Exception("Falha ao copiar backup: " & completo)
+                    End If
+                End If
+            Next
+        Catch exBackup As Exception
+            Log("ERRO ao criar backup: " & exBackup.ToString())
+            Try
+                If System.IO.Directory.Exists(pastaBackup) Then System.IO.Directory.Delete(pastaBackup, True)
+            Catch
+            End Try
+            MessageBox.Show("Não foi possível criar backup dos arquivos de saída:" & vbCrLf & exBackup.Message,
+                            "Erro - Inventor 2024", MessageBoxButtons.OK, MessageBoxIcon.Error)
+            Return False
+        End Try
+    End If
+
+    Dim erro As Exception = Nothing
+    Try
+        ThisApplication.SilentOperation = True
+        ThisApplication.ScreenUpdating = False
+        acao()
+    Catch ex As Exception
+        erro = ex
+        Log("ERRO: " & mensagemErro & " " & ex.ToString())
+        ' Fecha documentos criados nesta operacao (varias passadas: montagem antes das pecas)
+        For passada As Integer = 1 To 5
+            Dim fechouAlgo As Boolean = False
+            For i As Integer = ThisApplication.Documents.Count To 1 Step -1
+                Try
+                    Dim oDocNovo As Inventor.Document = ThisApplication.Documents.Item(i)
+                    If Not documentosAntes.Contains(ChaveDocumento(oDocNovo)) Then
+                        oDocNovo.Close(True)
+                        fechouAlgo = True
+                    End If
+                Catch
+                End Try
+            Next
+            If Not fechouAlgo Then Exit For
+        Next
+        ' Restaura o conjunto anterior
+        If pastaBackup <> "" Then
+            For Each completo As String In listaSaida
+                Try
+                    Dim copia As String = System.IO.Path.Combine(pastaBackup, System.IO.Path.GetFileName(completo))
+                    If existiamAntes.Contains(completo) Then
+                        System.IO.File.Copy(copia, completo, True)
+                    ElseIf System.IO.File.Exists(completo) Then
+                        System.IO.File.Delete(completo)
+                    End If
+                Catch ex2 As Exception
+                    Log("ERRO ao restaurar backup de " & completo & ": " & ex2.Message)
+                End Try
+            Next
+        End If
+    Finally
+        ThisApplication.ScreenUpdating = screenAnterior
+        ThisApplication.SilentOperation = silentAnterior
+        If pastaBackup <> "" Then
+            Try
+                System.IO.Directory.Delete(pastaBackup, True)
+            Catch exDel As Exception
+                Log("Aviso: não foi possível remover backup temporário " & pastaBackup & ": " & exDel.Message)
+            End Try
+        End If
+    End Try
+
+    If erro IsNot Nothing Then
+        Dim caminhoLog As String = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "gerador_canaletas.log")
+        MessageBox.Show((mensagemErro) & (vbCrLf) & (erro.Message) & (vbCrLf) & (vbCrLf) & "Detalhes no log: " & (caminhoLog),
+                        "Erro - Inventor 2024", MessageBoxButtons.OK, MessageBoxIcon.Error)
+        Return False
+    End If
+    Return True
+End Function
+
+Private Function NovaPeca() As PartDocument
+    Dim sModelo As String = ""
+    Try
+        sModelo = ThisApplication.FileManager.GetTemplateFile(
+            DocumentTypeEnum.kPartDocumentObject,
+            SystemOfMeasureEnum.kMetricSystemOfMeasure)
+    Catch
+        sModelo = ""
+    End Try
+
+    If String.IsNullOrEmpty(sModelo) OrElse Not System.IO.File.Exists(sModelo) Then
+        Dim sBase As String = ThisApplication.FileOptions.TemplatesPath
+        Dim candidatos() As String = {
+            System.IO.Path.Combine(sBase, "Metric", "Standard (mm).ipt"),
+            System.IO.Path.Combine(sBase, "Metric", "Padrão (mm).ipt"),
+            System.IO.Path.Combine(sBase, "Standard (mm).ipt"),
+            System.IO.Path.Combine(sBase, "Padrão (mm).ipt")
+        }
+        For Each c As String In candidatos
+            If System.IO.File.Exists(c) Then
+                sModelo = c
+                Exit For
+            End If
+        Next
+    End If
+
+    If String.IsNullOrEmpty(sModelo) OrElse Not System.IO.File.Exists(sModelo) Then
+        Throw New Exception("Template métrico de peça (.ipt) não encontrado. Verifique as opções de arquivo do Inventor.")
+    End If
+
+    Return DirectCast(ThisApplication.Documents.Add(DocumentTypeEnum.kPartDocumentObject, sModelo, True), PartDocument)
+End Function
+
+Private Function NovaMontagem() As AssemblyDocument
+    Dim sModelo As String = ""
+    Try
+        sModelo = ThisApplication.FileManager.GetTemplateFile(
+            DocumentTypeEnum.kAssemblyDocumentObject,
+            SystemOfMeasureEnum.kMetricSystemOfMeasure)
+    Catch
+        sModelo = ""
+    End Try
+
+    If String.IsNullOrEmpty(sModelo) OrElse Not System.IO.File.Exists(sModelo) Then
+        Dim sBase As String = ThisApplication.FileOptions.TemplatesPath
+        Dim candidatos() As String = {
+            System.IO.Path.Combine(sBase, "Metric", "Standard (mm).iam"),
+            System.IO.Path.Combine(sBase, "Metric", "Padrão (mm).iam"),
+            System.IO.Path.Combine(sBase, "Standard (mm).iam"),
+            System.IO.Path.Combine(sBase, "Padrão (mm).iam")
+        }
+        For Each c As String In candidatos
+            If System.IO.File.Exists(c) Then
+                sModelo = c
+                Exit For
+            End If
+        Next
+    End If
+
+    If String.IsNullOrEmpty(sModelo) OrElse Not System.IO.File.Exists(sModelo) Then
+        Throw New Exception("Template métrico de montagem (.iam) não encontrado. Verifique as opções de arquivo do Inventor.")
+    End If
+
+    Return DirectCast(ThisApplication.Documents.Add(DocumentTypeEnum.kAssemblyDocumentObject, sModelo, True), AssemblyDocument)
+End Function
+
+Private Sub FecharSeAberto(ByVal caminho As String, Optional ByVal descartarAlteracoesConfirmado As Boolean = False)
+    If String.IsNullOrWhiteSpace(caminho) Then Return
+    Dim completo As String
+    Try
+        completo = System.IO.Path.GetFullPath(caminho)
+    Catch ex As Exception
+        Throw New ArgumentException("Caminho inválido para fechar documento: " & caminho, ex)
+    End Try
+
+    ' Fecha primeiro as montagens abertas que referenciam o documento
+    ' (ex.: quadro anterior aberto segurando a canaleta interna), senao
+    ' o Close do documento referenciado nao surte efeito.
+    For passada As Integer = 1 To 5
+        Dim fechouAlgum As Boolean = False
+        For i As Integer = ThisApplication.Documents.Count To 1 Step -1
+            Try
+                Dim oDocItem As Inventor.Document = ThisApplication.Documents.Item(i)
+                If String.Equals(oDocItem.FullFileName, completo, StringComparison.OrdinalIgnoreCase) Then Continue For
+                Dim referencia As Boolean = False
+                For Each oRef As Inventor.Document In oDocItem.ReferencedDocuments
+                    If String.Equals(oRef.FullFileName, completo, StringComparison.OrdinalIgnoreCase) Then
+                        referencia = True
+                        Exit For
+                    End If
+                Next
+                If referencia Then
+                    If oDocItem.Dirty AndAlso Not descartarAlteracoesConfirmado Then
+                        Throw New Exception("A montagem aberta " & oDocItem.FullFileName &
+                                            " referencia " & completo & " e tem alterações não salvas." &
+                                            " Salve ou feche manualmente e tente novamente.")
+                    End If
+                    oDocItem.Close(True)
+                    fechouAlgum = True
+                End If
+            Catch ex As Exception
+                If ex.Message.Contains("referencia") Then Throw
+            End Try
+        Next
+        If Not fechouAlgum Then Exit For
+    Next
+
+    Dim bloqueado As Boolean = False
+    For i As Integer = ThisApplication.Documents.Count To 1 Step -1
+        Try
+            Dim oDocItem As Inventor.Document = ThisApplication.Documents.Item(i)
+            If String.Equals(oDocItem.FullFileName, completo, StringComparison.OrdinalIgnoreCase) Then
+                If oDocItem.Dirty AndAlso Not descartarAlteracoesConfirmado Then
+                    bloqueado = True
+                    Exit For
+                End If
+                oDocItem.Close(True)
+            End If
+        Catch
+        End Try
+    Next
+    If bloqueado Then
+        Throw New Exception("O documento está aberto com alterações não salvas: " & completo &
+                            ". Salve ou feche manualmente e tente novamente.")
+    End If
+    For Each oDocItem As Inventor.Document In ThisApplication.Documents
+        If String.Equals(oDocItem.FullFileName, completo, StringComparison.OrdinalIgnoreCase) Then
+            Throw New Exception("Não foi possível fechar o documento aberto: " & completo &
+                                ". Feche manualmente as montagens que o referenciam e tente novamente.")
+        End If
+    Next
+End Sub
+
+Private Sub FecharDocumentoSeguro(oDoc As Inventor.Document)
+    Try
+        If oDoc IsNot Nothing Then oDoc.Close(True)
+    Catch ex As Exception
+        Log("Aviso: nao foi possivel fechar documento: " & ex.Message)
+    End Try
+End Sub
+
+Private Sub VerificarSaudeModelo(oDoc As Document)
+    ' Com SilentOperation, feature que falha pode nascer "sick" sem lancar excecao.
+    Dim problemas As New List(Of String)
+    Try
+        Dim oDef As Object = oDoc.ComponentDefinition
+        If oDef Is Nothing Then Return
+        Try
+            Dim oFeatures As Object = oDef.Features
+            If oFeatures IsNot Nothing Then
+                For Each oFeature As Object In oFeatures
+                    Try
+                        Select Case CType(oFeature.HealthStatus, HealthStatusEnum)
+                            Case HealthStatusEnum.kInErrorHealth, HealthStatusEnum.kCannotComputeHealth,
+                                 HealthStatusEnum.kDriverLostHealth, HealthStatusEnum.kInvalidLimitsHealth,
+                                 HealthStatusEnum.kInconsistentHealth
+                                problemas.Add("Feature: " & oFeature.Name)
+                        End Select
+                    Catch
+                    End Try
+                Next
+            End If
+        Catch
+        End Try
+        Try
+            Dim oRestricoes As Object = oDef.Constraints
+            If oRestricoes IsNot Nothing Then
+                For Each oRestricao As Object In oRestricoes
+                    Try
+                        Select Case CType(oRestricao.HealthStatus, HealthStatusEnum)
+                            Case HealthStatusEnum.kInErrorHealth, HealthStatusEnum.kCannotComputeHealth,
+                                 HealthStatusEnum.kDriverLostHealth, HealthStatusEnum.kInvalidLimitsHealth,
+                                 HealthStatusEnum.kInconsistentHealth
+                                problemas.Add("Restrição: " & oRestricao.Name)
+                        End Select
+                    Catch
+                    End Try
+                Next
+            End If
+        Catch
+        End Try
+    Catch
+    End Try
+    If problemas.Count > 0 Then
+        Throw New Exception("Modelo com erro de cálculo em: " & String.Join(", ", problemas))
+    End If
+End Sub
+
+Private Sub SalvarDocumento(oDoc As Document, caminho As String)
+    If oDoc Is Nothing Then Throw New ArgumentNullException("oDoc")
+    Dim pasta As String = System.IO.Path.GetDirectoryName(caminho)
+    If Not String.IsNullOrEmpty(pasta) AndAlso Not System.IO.Directory.Exists(pasta) Then
+        System.IO.Directory.CreateDirectory(pasta)
+    End If
+    oDoc.Update()
+    VerificarSaudeModelo(oDoc)
+    ' Document.SaveAs não retorna Boolean na API do Inventor.
+    oDoc.SaveAs(caminho, False)
+    If Not System.IO.File.Exists(caminho) OrElse
+       Not String.Equals(oDoc.FullFileName, System.IO.Path.GetFullPath(caminho), StringComparison.OrdinalIgnoreCase) Then
+        Throw New Exception("Falha ao salvar: " & caminho)
+    End If
+End Sub
+
+Private Function NovoEsboco(oCompDef As PartComponentDefinition,
+                            ByVal indicePlano As Integer,
+                            ByVal indiceEixoX As Integer,
+                            ByVal eixoXNatural As Boolean,
+                            ByVal nome As String) As PlanarSketch
+    ' Orientacao explicita do esboco (nao depende da inferencia do template):
+    '   YZ (1), eixo X do esboco = +Y: NovoEsboco(def, 1, 2, True,  nome)
+    '   XZ (2), eixo X do esboco = -X: NovoEsboco(def, 2, 1, False, nome)
+    '   XY (3), eixo X do esboco = +X: NovoEsboco(def, 3, 1, True,  nome)
+    ' Indices de origem sao garantidos pela API: planos 1=YZ 2=XZ 3=XY, eixos 1=X 2=Y 3=Z.
+    Dim oEsboco As PlanarSketch = oCompDef.Sketches.AddWithOrientation(
+        oCompDef.WorkPlanes.Item(indicePlano),
+        oCompDef.WorkAxes.Item(indiceEixoX),
+        eixoXNatural, True, oCompDef.WorkPoints.Item(1), False)
+    NomearSeguro(oEsboco, nome)
+    Return oEsboco
+End Function
+
+Private Sub NomearSeguro(oObjeto As Object, ByVal nome As String)
+    Try
+        oObjeto.Name = nome
+    Catch
+        ' Nome ja usado no template: manter o nome automatico.
+    End Try
+End Sub
+
+Private Function ObterPerfilValido(oBoceto As PlanarSketch, Optional ByVal caminhosEsperados As Integer = 0) As Profile
+    If oBoceto Is Nothing Then
+        Throw New Exception("Esboço nulo.")
+    End If
+    ' Profiles comeca vazio: quem cria o perfil e o AddForSolid.
+    Dim oPerfil As Profile = oBoceto.Profiles.AddForSolid()
+    If oPerfil Is Nothing OrElse oPerfil.Count = 0 Then
+        Throw New Exception("Esboço não forma perfil fechado: " & (oBoceto.Name))
+    End If
+    If caminhosEsperados > 0 AndAlso oPerfil.Count <> caminhosEsperados Then
+        Throw New Exception("Esboço " & (oBoceto.Name) & ": esperados " & (caminhosEsperados) & " caminhos fechados, encontrados " & (oPerfil.Count) & ".")
+    End If
+    For i As Integer = 1 To oPerfil.Count
+        If Not oPerfil.Item(i).Closed OrElse Not oPerfil.Item(i).AddsMaterial Then
+            Throw New Exception("Esboço " & (oBoceto.Name) & ": caminho " & (i) & " aberto ou sem material.")
+        End If
+    Next
+    Return oPerfil
+End Function
+
+Private Function NumeroFinitoPositivo(ByVal valor As Double) As Boolean
+    Return Not Double.IsNaN(valor) AndAlso Not Double.IsInfinity(valor) AndAlso valor > 0
+End Function
+
+Private Sub ValidarCaminhoSaida(ByVal caminho As String, ByVal extensaoEsperada As String)
+    If String.IsNullOrWhiteSpace(caminho) OrElse Not System.IO.Path.IsPathRooted(caminho) Then
+        Throw New ArgumentException("Caminho de saída deve ser absoluto: " & caminho)
+    End If
+    If Not String.Equals(System.IO.Path.GetExtension(caminho), extensaoEsperada, StringComparison.OrdinalIgnoreCase) Then
+        Throw New ArgumentException("Extensão esperada " & (extensaoEsperada) & ": " & (caminho))
+    End If
+End Sub
+
+Private Function ExtrudirDistancia( _
+    ByVal oCompDef As PartComponentDefinition, _
+    ByVal oPerfil As Profile, _
+    ByVal distCm As Double, _
+    ByVal dirExt As PartFeatureExtentDirectionEnum, _
+    ByVal operacao As PartFeatureOperationEnum) As ExtrudeFeature
+
+    If oCompDef Is Nothing Then Throw New ArgumentNullException("oCompDef")
+    If oPerfil Is Nothing Then Throw New ArgumentNullException("oPerfil")
+    If Double.IsNaN(distCm) OrElse Double.IsInfinity(distCm) OrElse distCm <= 0 Then
+        Throw New ArgumentException("distCm deve ser positivo e finito.")
+    End If
+    Dim oExtDef As ExtrudeDefinition = oCompDef.Features.ExtrudeFeatures.CreateExtrudeDefinition(oPerfil, operacao)
+    oExtDef.SetDistanceExtent(distCm, dirExt)
+    Return oCompDef.Features.ExtrudeFeatures.Add(oExtDef)
+End Function
+
+' Quantidade de repetições sem que a ultima caia fora da peca,
+' considerando onde termina a primeira ocorrência.
+Private Function ContarRepeticoes(ByVal comprimentoCm As Double, ByVal fimPrimeiraCm As Double, ByVal passoCm As Double) As Integer
+    If passoCm <= 0 OrElse comprimentoCm < fimPrimeiraCm Then Return 1
+    Return CInt(System.Math.Floor((comprimentoCm - fimPrimeiraCm + 0.000001) / passoCm)) + 1
+End Function
+
+' Corte que atravessa a peca nos dois sentidos a partir do plano do esboco,
+' evitando face inicial coplanar com a face da peca (falha booleana classica).
+Private Function ExtrudirCorteAtravesando(oCompDef As PartComponentDefinition,
+                                          oPerfil As Profile,
+                                          distanciaCm As Double) As ExtrudeFeature
+    Return ExtrudirDistancia(oCompDef, oPerfil, distanciaCm * 2.0,
+                             PartFeatureExtentDirectionEnum.kSymmetricExtentDirection,
+                             PartFeatureOperationEnum.kCutOperation)
+End Function
+
+Private Sub CriarPadraoLinearX( _
+    ByVal oCompDef As PartComponentDefinition, _
+    ByVal oFeature As PartFeature, _
+    ByVal quantidade As Integer, _
+    ByVal espacamentoCm As Double)
+
+    If quantidade < 2 Then Return
+    If espacamentoCm <= 0 Then Return
+
+    Dim oObjColl As ObjectCollection = ThisApplication.TransientObjects.CreateObjectCollection()
+    oObjColl.Add(oFeature)
+
+    Dim oEixoX As WorkAxis = oCompDef.WorkAxes.Item(1)  ' eixo X de origem
+
+    Dim oPatDef As RectangularPatternFeatureDefinition = _
+        oCompDef.Features.RectangularPatternFeatures.CreateDefinition( _
+            oObjColl, oEixoX, True, quantidade, espacamentoCm, PatternSpacingTypeEnum.kDefault)
+
+    oPatDef.ComputeType = PatternComputeTypeEnum.kIdenticalCompute
+    oPatDef.OrientationMethod = PatternOrientationEnum.kIdentical
+
+    Dim oPadrao As RectangularPatternFeature = oCompDef.Features.RectangularPatternFeatures.AddByDefinition(oPatDef)
+    Try
+        oPadrao.Name = "Padrao_Furos"
+    Catch
+        ' Nome já usado nesta peça: manter o nome automático.
+    End Try
+End Sub
+
+'====================================================================================================
+' MOTOR DE CRIAÇÃO DA CANALETA (CORPO + TAMPA + MONTAGEM)
+'====================================================================================================
+Private Sub CriarCanaletaCompleta( _
+    ByVal larguraCanaletaCm As Double, _
+    ByVal alturaCanaletaCm As Double, _
+    ByVal comprimentoMM As Double, _
+    ByVal tipoRasgo As String, _
+    ByVal cortarEsquinas45 As Boolean, _
+    ByVal tipoCorte90 As String, _
+    ByVal caminhoCorpo As String, _
+    ByVal caminhoTampa As String, _
+    ByVal caminhoCanaleta As String, _
+    ByVal abrirAoFinal As Boolean, _
+    Optional ByVal descartarAlteracoesConfirmado As Boolean = False)
+
+    If Not NumeroFinitoPositivo(larguraCanaletaCm) OrElse Not NumeroFinitoPositivo(alturaCanaletaCm) OrElse
+       Not NumeroFinitoPositivo(comprimentoMM) Then
+        Throw New ArgumentException("Dimensões da canaleta e comprimento devem ser positivos e finitos.")
+    End If
+    If comprimentoMM < COMPRIMENTO_MIN_MM OrElse comprimentoMM > COMPRIMENTO_MAX_MM Then
+        Throw New ArgumentException("Comprimento fora da faixa (" & (FormatarMM(COMPRIMENTO_MIN_MM)) & " a " & (FormatarMM(COMPRIMENTO_MAX_MM)) & " mm): " & (FormatarMM(comprimentoMM)) & " mm.")
+    End If
+    ValidarCaminhoSaida(caminhoCorpo, ".ipt")
+    ValidarCaminhoSaida(caminhoTampa, ".ipt")
+    ValidarCaminhoSaida(caminhoCanaleta, ".iam")
+    If String.Equals(caminhoCorpo, caminhoTampa, StringComparison.OrdinalIgnoreCase) OrElse
+       String.Equals(caminhoCorpo, caminhoCanaleta, StringComparison.OrdinalIgnoreCase) OrElse
+       String.Equals(caminhoTampa, caminhoCanaleta, StringComparison.OrdinalIgnoreCase) Then
+        Throw New ArgumentException("Os caminhos de corpo, tampa e montagem devem ser distintos.")
+    End If
+    If tipoRasgo <> "Fechado" AndAlso tipoRasgo <> "Aberto" AndAlso tipoRasgo <> "Sem rasgos" Then
+        Throw New ArgumentException("Tipo de rasgo desconhecido: " & tipoRasgo)
+    End If
+    tipoCorte90 = NormalizarTipoCorte90(tipoCorte90)
+    If cortarEsquinas45 AndAlso tipoCorte90 <> "Nenhum" Then
+        Throw New ArgumentException("Corte 45° e corte 90° são mutuamente exclusivos.")
+    End If
+
+    Dim comprimentoCm As Double = comprimentoMM / 10.0
+    Dim oTrans As TransientGeometry = ThisApplication.TransientGeometry
+
+    ' Validação de comprimento mínimo para corte 45°
+    If cortarEsquinas45 AndAlso comprimentoCm <= 2.0 * larguraCanaletaCm + 1.0 Then
+        Throw New Exception("Comprimento " & (FormatarMM(comprimentoMM)) & " mm insuficiente para corte 45° em ambas as extremidades (mínimo " & (FormatarMM(2.0 * larguraCanaletaCm * 10.0 + 10.0)) & " mm, incluindo trecho reto).")
+    End If
+
+    FecharSeAberto(caminhoCanaleta, descartarAlteracoesConfirmado)
+    FecharSeAberto(caminhoCorpo, descartarAlteracoesConfirmado)
+    FecharSeAberto(caminhoTampa, descartarAlteracoesConfirmado)
+
+    '--------------------------------------------------------- 1. CORPO ---------------------------------------------------------
+    Dim oDoc As PartDocument = NovaPeca()
+    Dim oCompDef As PartComponentDefinition = oDoc.ComponentDefinition
+
+    Dim oBoceto As PlanarSketch = NovoEsboco(oCompDef, 1, 2, True, "Esboco_Corpo")
+
+    Dim P1X As Double = 0, P1Y As Double = -0.1
+    Dim P2X As Double = 0, P2Y As Double = -(larguraCanaletaCm - 0.1)
+    Dim P3X As Double = 0.1, P3Y As Double = -larguraCanaletaCm
+    Dim P4X As Double = (alturaCanaletaCm - 1), P4Y As Double = -larguraCanaletaCm
+    Dim P5X As Double = (alturaCanaletaCm - 0.4), P5Y As Double = -(larguraCanaletaCm - 0.3)
+    Dim P6X As Double = (alturaCanaletaCm - 0.2), P6Y As Double = -(larguraCanaletaCm - 0.3)
+    Dim P7X As Double = (alturaCanaletaCm - 0.2), P7Y As Double = -(larguraCanaletaCm - 0.2)
+    Dim P8X As Double = alturaCanaletaCm, P8Y As Double = -(larguraCanaletaCm - 0.2)
+    Dim P9X As Double = alturaCanaletaCm, P9Y As Double = -(larguraCanaletaCm - 0.5)
+    Dim P10X As Double = (alturaCanaletaCm - 0.4), P10Y As Double = -(larguraCanaletaCm - 0.5)
+    Dim P11X As Double = (alturaCanaletaCm - 1), P11Y As Double = -(larguraCanaletaCm - 0.2)
+    Dim P12X As Double = 0.3, P12Y As Double = -(larguraCanaletaCm - 0.2)
+    Dim P13X As Double = 0.2, P13Y As Double = -(larguraCanaletaCm - 0.3)
+    Dim P14X As Double = 0.2, P14Y As Double = -0.3
+    Dim P15X As Double = 0.3, P15Y As Double = -0.2
+    Dim P16X As Double = (alturaCanaletaCm - 1), P16Y As Double = -0.2
+    Dim P17X As Double = (alturaCanaletaCm - 0.4), P17Y As Double = -0.5
+    Dim P18X As Double = alturaCanaletaCm, P18Y As Double = -0.5
+    Dim P19X As Double = alturaCanaletaCm, P19Y As Double = -0.2
+    Dim P20X As Double = (alturaCanaletaCm - 0.2), P20Y As Double = -0.2
+    Dim P21X As Double = (alturaCanaletaCm - 0.2), P21Y As Double = -0.3
+    Dim P22X As Double = (alturaCanaletaCm - 0.4), P22Y As Double = -0.3
+    Dim P23X As Double = (alturaCanaletaCm - 1), P23Y As Double = 0
+    Dim P24X As Double = 0.1, P24Y As Double = 0
+    Dim P25X As Double = 0.1, P25Y As Double = -0.1
+    Dim P26X As Double = 0.1, P26Y As Double = -(larguraCanaletaCm - 0.1)
+    Dim P27X As Double = 0.3, P27Y As Double = -(larguraCanaletaCm - 0.3)
+    Dim P28X As Double = 0.3, P28Y As Double = -0.3
+
+    Dim oPontos As SketchPoints = oBoceto.SketchPoints
+    With oPontos
+        .Add(oTrans.CreatePoint2d(P1X, P1Y), False) : .Add(oTrans.CreatePoint2d(P2X, P2Y), False) : .Add(oTrans.CreatePoint2d(P3X, P3Y), False)
+        .Add(oTrans.CreatePoint2d(P4X, P4Y), False) : .Add(oTrans.CreatePoint2d(P5X, P5Y), False) : .Add(oTrans.CreatePoint2d(P6X, P6Y), False)
+        .Add(oTrans.CreatePoint2d(P7X, P7Y), False) : .Add(oTrans.CreatePoint2d(P8X, P8Y), False) : .Add(oTrans.CreatePoint2d(P9X, P9Y), False)
+        .Add(oTrans.CreatePoint2d(P10X, P10Y), False) : .Add(oTrans.CreatePoint2d(P11X, P11Y), False) : .Add(oTrans.CreatePoint2d(P12X, P12Y), False)
+        .Add(oTrans.CreatePoint2d(P13X, P13Y), False) : .Add(oTrans.CreatePoint2d(P14X, P14Y), False) : .Add(oTrans.CreatePoint2d(P15X, P15Y), False)
+        .Add(oTrans.CreatePoint2d(P16X, P16Y), False) : .Add(oTrans.CreatePoint2d(P17X, P17Y), False) : .Add(oTrans.CreatePoint2d(P18X, P18Y), False)
+        .Add(oTrans.CreatePoint2d(P19X, P19Y), False) : .Add(oTrans.CreatePoint2d(P20X, P20Y), False) : .Add(oTrans.CreatePoint2d(P21X, P21Y), False)
+        .Add(oTrans.CreatePoint2d(P22X, P22Y), False) : .Add(oTrans.CreatePoint2d(P23X, P23Y), False) : .Add(oTrans.CreatePoint2d(P24X, P24Y), False)
+        .Add(oTrans.CreatePoint2d(P25X, P25Y), False) : .Add(oTrans.CreatePoint2d(P26X, P26Y), False) : .Add(oTrans.CreatePoint2d(P27X, P27Y), False)
+        .Add(oTrans.CreatePoint2d(P28X, P28Y), False)
+    End With
+
+    Dim oLinhas As SketchLines = oBoceto.SketchLines
+    With oLinhas
+        .AddByTwoPoints(oPontos.Item(1), oPontos.Item(2)) : .AddByTwoPoints(oPontos.Item(3), oPontos.Item(4)) : .AddByTwoPoints(oPontos.Item(4), oPontos.Item(5))
+        .AddByTwoPoints(oPontos.Item(5), oPontos.Item(6)) : .AddByTwoPoints(oPontos.Item(6), oPontos.Item(7)) : .AddByTwoPoints(oPontos.Item(7), oPontos.Item(8))
+        .AddByTwoPoints(oPontos.Item(8), oPontos.Item(9)) : .AddByTwoPoints(oPontos.Item(9), oPontos.Item(10)) : .AddByTwoPoints(oPontos.Item(10), oPontos.Item(11))
+        .AddByTwoPoints(oPontos.Item(11), oPontos.Item(12)) : .AddByTwoPoints(oPontos.Item(13), oPontos.Item(14)) : .AddByTwoPoints(oPontos.Item(15), oPontos.Item(16))
+        .AddByTwoPoints(oPontos.Item(16), oPontos.Item(17)) : .AddByTwoPoints(oPontos.Item(17), oPontos.Item(18)) : .AddByTwoPoints(oPontos.Item(18), oPontos.Item(19))
+        .AddByTwoPoints(oPontos.Item(19), oPontos.Item(20)) : .AddByTwoPoints(oPontos.Item(20), oPontos.Item(21)) : .AddByTwoPoints(oPontos.Item(21), oPontos.Item(22))
+        .AddByTwoPoints(oPontos.Item(22), oPontos.Item(23)) : .AddByTwoPoints(oPontos.Item(23), oPontos.Item(24))
+    End With
+
+    Dim oArcos As SketchArcs = oBoceto.SketchArcs
+    With oArcos
+        .AddByCenterStartEndPoint(oPontos.Item(25), oPontos.Item(24), oPontos.Item(1))
+        .AddByCenterStartEndPoint(oPontos.Item(26), oPontos.Item(2), oPontos.Item(3))
+        .AddByCenterStartEndPoint(oPontos.Item(27), oPontos.Item(13), oPontos.Item(12))
+        .AddByCenterStartEndPoint(oPontos.Item(28), oPontos.Item(15), oPontos.Item(14))
+    End With
+
+    Dim oPerfil As Profile = ObterPerfilValido(oBoceto, 1)
+    Dim oExtCorpo As ExtrudeFeature = ExtrudirDistancia(oCompDef, oPerfil, comprimentoCm, PartFeatureExtentDirectionEnum.kPositiveExtentDirection, PartFeatureOperationEnum.kJoinOperation)
+    NomearSeguro(oExtCorpo, "Extrusao_Corpo")
+
+    '----------------------------------------------- Rasgos laterais (furos) ----------------------------------------------------
+    If tipoRasgo = "Fechado" OrElse tipoRasgo = "Aberto" Then
+        oBoceto = NovoEsboco(oCompDef, 3, 1, True, "Esboco_Rasgos")
+
+        P1X = 1.1 : P1Y = 0.4 : P2X = 1.7 : P2Y = 0.4 : P3X = 1.8 : P3Y = 0.5 : P4X = 1.8 : P4Y = alturaCanaletaCm - 1.2
+        P5X = 1.7 : P5Y = alturaCanaletaCm - 1.1 : P6X = 1.1 : P6Y = alturaCanaletaCm - 1.1 : P7X = 1.0 : P7Y = alturaCanaletaCm - 1.2 : P8X = 1.0 : P8Y = 0.5
+        P9X = 1.1 : P9Y = 0.5 : P10X = 1.7 : P10Y = 0.5 : P11X = 1.7 : P11Y = alturaCanaletaCm - 1.2 : P12X = 1.1 : P12Y = alturaCanaletaCm - 1.2
+        P13X = 1.7 : P13Y = alturaCanaletaCm : P14X = 1.1 : P14Y = alturaCanaletaCm
+
+        oPontos = oBoceto.SketchPoints
+        With oPontos
+            .Add(oTrans.CreatePoint2d(P1X, P1Y), False) : .Add(oTrans.CreatePoint2d(P2X, P2Y), False) : .Add(oTrans.CreatePoint2d(P3X, P3Y), False)
+            .Add(oTrans.CreatePoint2d(P4X, P4Y), False) : .Add(oTrans.CreatePoint2d(P5X, P5Y), False) : .Add(oTrans.CreatePoint2d(P6X, P6Y), False)
+            .Add(oTrans.CreatePoint2d(P7X, P7Y), False) : .Add(oTrans.CreatePoint2d(P8X, P8Y), False) : .Add(oTrans.CreatePoint2d(P9X, P9Y), False)
+            .Add(oTrans.CreatePoint2d(P10X, P10Y), False) : .Add(oTrans.CreatePoint2d(P11X, P11Y), False) : .Add(oTrans.CreatePoint2d(P12X, P12Y), False)
+            If tipoRasgo = "Aberto" Then
+                .Add(oTrans.CreatePoint2d(P13X, P13Y), False)
+                .Add(oTrans.CreatePoint2d(P14X, P14Y), False)
+            End If
+        End With
+
+        oLinhas = oBoceto.SketchLines
+        With oLinhas
+            .AddByTwoPoints(oPontos.Item(1), oPontos.Item(2))
+            .AddByTwoPoints(oPontos.Item(3), oPontos.Item(4))
+            .AddByTwoPoints(oPontos.Item(7), oPontos.Item(8))
+            If tipoRasgo = "Aberto" Then
+                .AddByTwoPoints(oPontos.Item(5), oPontos.Item(13))
+                .AddByTwoPoints(oPontos.Item(13), oPontos.Item(14))
+                .AddByTwoPoints(oPontos.Item(6), oPontos.Item(14))
+            Else
+                .AddByTwoPoints(oPontos.Item(5), oPontos.Item(6))
+            End If
+        End With
+
+        oArcos = oBoceto.SketchArcs
+        With oArcos
+            .AddByCenterStartEndPoint(oPontos.Item(9), oPontos.Item(8), oPontos.Item(1))
+            .AddByCenterStartEndPoint(oPontos.Item(10), oPontos.Item(2), oPontos.Item(3))
+            .AddByCenterStartEndPoint(oPontos.Item(11), oPontos.Item(4), oPontos.Item(5))
+            .AddByCenterStartEndPoint(oPontos.Item(12), oPontos.Item(6), oPontos.Item(7))
+        End With
+
+        oPerfil = ObterPerfilValido(oBoceto, 1)
+        Dim oExtFuro As ExtrudeFeature = ExtrudirCorteAtravesando(oCompDef, oPerfil, System.Math.Max(larguraCanaletaCm, alturaCanaletaCm) + 0.1)
+        NomearSeguro(oExtFuro, "Rasgo_Lateral")
+
+        ' Primeiro rasgo termina em x = 1,8 cm.
+        Dim quantidadeFuros As Integer = ContarRepeticoes(comprimentoCm - P1X, P3X, PASSO_FURO_CANALETA_CM)  ' margem final = inicial (P1X); P3X = fim do primeiro rasgo
+        If quantidadeFuros >= 2 Then
+            CriarPadraoLinearX(oCompDef, oExtFuro, quantidadeFuros, PASSO_FURO_CANALETA_CM)
+        End If
+    End If
+
+    '----------------------------------------------- Corte 45° nas extremidades -------------------------------------------------
+    If cortarEsquinas45 Then
+        oBoceto = NovoEsboco(oCompDef, 2, 1, False, "Esboco_Esquinas45_Corpo")
+
+        oPontos = oBoceto.SketchPoints
+        With oPontos
+            .Add(oTrans.CreatePoint2d(0, 0), False)
+            .Add(oTrans.CreatePoint2d(-larguraCanaletaCm, 0), False)
+            .Add(oTrans.CreatePoint2d(0, -larguraCanaletaCm), False)
+            .Add(oTrans.CreatePoint2d(-(comprimentoCm - larguraCanaletaCm), 0), False)
+            .Add(oTrans.CreatePoint2d(-comprimentoCm, 0), False)
+            .Add(oTrans.CreatePoint2d(-comprimentoCm, -larguraCanaletaCm), False)
+        End With
+
+        oLinhas = oBoceto.SketchLines
+        With oLinhas
+            .AddByTwoPoints(oPontos.Item(1), oPontos.Item(2))
+            .AddByTwoPoints(oPontos.Item(2), oPontos.Item(3))
+            .AddByTwoPoints(oPontos.Item(3), oPontos.Item(1))
+            .AddByTwoPoints(oPontos.Item(4), oPontos.Item(5))
+            .AddByTwoPoints(oPontos.Item(5), oPontos.Item(6))
+            .AddByTwoPoints(oPontos.Item(6), oPontos.Item(4))
+        End With
+
+        oPerfil = ObterPerfilValido(oBoceto, 2)
+        Dim oExtCorte As ExtrudeFeature = ExtrudirCorteAtravesando(oCompDef, oPerfil, System.Math.Max(larguraCanaletaCm, alturaCanaletaCm) + 0.1)
+        NomearSeguro(oExtCorte, "Corte45_Corpo")
+    End If
+
+    SalvarDocumento(oDoc, caminhoCorpo)
+    FecharDocumentoSeguro(oDoc)
+
+    '--------------------------------------------------------- 2. TAMPA ---------------------------------------------------------
+    oDoc = NovaPeca()
+    oCompDef = oDoc.ComponentDefinition
+
+    oBoceto = NovoEsboco(oCompDef, 1, 2, True, "Esboco_Tampa")
+
+    P1X = 0 : P1Y = -0.1 : P2X = 0 : P2Y = -0.3 : P3X = 0.2 : P3Y = -0.3 : P4X = 0.2 : P4Y = -0.2 : P5X = 0.6 : P5Y = -0.2 : P6X = 0.7 : P6Y = -0.3
+    P7X = 0.7 : P7Y = -(larguraCanaletaCm - 0.3) : P8X = 0.6 : P8Y = -(larguraCanaletaCm - 0.2) : P9X = 0.2 : P9Y = -(larguraCanaletaCm - 0.2) : P10X = 0.2 : P10Y = -(larguraCanaletaCm - 0.3)
+    P11X = 0 : P11Y = -(larguraCanaletaCm - 0.3) : P12X = 0 : P12Y = -(larguraCanaletaCm - 0.1) : P13X = 0.1 : P13Y = -larguraCanaletaCm : P14X = 0.8 : P14Y = -larguraCanaletaCm
+    P15X = 0.9 : P15Y = -(larguraCanaletaCm - 0.1) : P16X = 0.9 : P16Y = -0.1 : P17X = 0.8 : P17Y = 0 : P18X = 0.1 : P18Y = 0 : P19X = 0.1 : P19Y = -0.1
+    P20X = 0.6 : P20Y = -0.3 : P21X = 0.6 : P21Y = -(larguraCanaletaCm - 0.3) : P22X = 0.1 : P22Y = -(larguraCanaletaCm - 0.1) : P23X = 0.8 : P23Y = -(larguraCanaletaCm - 0.1)
+    P24X = 0.8 : P24Y = -0.1
+
+    oPontos = oBoceto.SketchPoints
+    With oPontos
+        .Add(oTrans.CreatePoint2d(P1X, P1Y), False) : .Add(oTrans.CreatePoint2d(P2X, P2Y), False) : .Add(oTrans.CreatePoint2d(P3X, P3Y), False)
+        .Add(oTrans.CreatePoint2d(P4X, P4Y), False) : .Add(oTrans.CreatePoint2d(P5X, P5Y), False) : .Add(oTrans.CreatePoint2d(P6X, P6Y), False)
+        .Add(oTrans.CreatePoint2d(P7X, P7Y), False) : .Add(oTrans.CreatePoint2d(P8X, P8Y), False) : .Add(oTrans.CreatePoint2d(P9X, P9Y), False)
+        .Add(oTrans.CreatePoint2d(P10X, P10Y), False) : .Add(oTrans.CreatePoint2d(P11X, P11Y), False) : .Add(oTrans.CreatePoint2d(P12X, P12Y), False)
+        .Add(oTrans.CreatePoint2d(P13X, P13Y), False) : .Add(oTrans.CreatePoint2d(P14X, P14Y), False) : .Add(oTrans.CreatePoint2d(P15X, P15Y), False)
+        .Add(oTrans.CreatePoint2d(P16X, P16Y), False) : .Add(oTrans.CreatePoint2d(P17X, P17Y), False) : .Add(oTrans.CreatePoint2d(P18X, P18Y), False)
+        .Add(oTrans.CreatePoint2d(P19X, P19Y), False) : .Add(oTrans.CreatePoint2d(P20X, P20Y), False) : .Add(oTrans.CreatePoint2d(P21X, P21Y), False)
+        .Add(oTrans.CreatePoint2d(P22X, P22Y), False) : .Add(oTrans.CreatePoint2d(P23X, P23Y), False) : .Add(oTrans.CreatePoint2d(P24X, P24Y), False)
+    End With
+
+    oLinhas = oBoceto.SketchLines
+    With oLinhas
+        .AddByTwoPoints(oPontos.Item(1), oPontos.Item(2)) : .AddByTwoPoints(oPontos.Item(2), oPontos.Item(3)) : .AddByTwoPoints(oPontos.Item(3), oPontos.Item(4))
+        .AddByTwoPoints(oPontos.Item(4), oPontos.Item(5)) : .AddByTwoPoints(oPontos.Item(6), oPontos.Item(7)) : .AddByTwoPoints(oPontos.Item(8), oPontos.Item(9))
+        .AddByTwoPoints(oPontos.Item(9), oPontos.Item(10)) : .AddByTwoPoints(oPontos.Item(10), oPontos.Item(11)) : .AddByTwoPoints(oPontos.Item(11), oPontos.Item(12))
+        .AddByTwoPoints(oPontos.Item(13), oPontos.Item(14)) : .AddByTwoPoints(oPontos.Item(15), oPontos.Item(16)) : .AddByTwoPoints(oPontos.Item(17), oPontos.Item(18))
+    End With
+
+    oArcos = oBoceto.SketchArcs
+    With oArcos
+        .AddByCenterStartEndPoint(oPontos.Item(19), oPontos.Item(18), oPontos.Item(1))
+        .AddByCenterStartEndPoint(oPontos.Item(20), oPontos.Item(6), oPontos.Item(5))
+        .AddByCenterStartEndPoint(oPontos.Item(21), oPontos.Item(8), oPontos.Item(7))
+        .AddByCenterStartEndPoint(oPontos.Item(22), oPontos.Item(12), oPontos.Item(13))
+        .AddByCenterStartEndPoint(oPontos.Item(23), oPontos.Item(14), oPontos.Item(15))
+        .AddByCenterStartEndPoint(oPontos.Item(24), oPontos.Item(16), oPontos.Item(17))
+    End With
+
+    oPerfil = ObterPerfilValido(oBoceto, 1)
+    Dim oExtTampa As ExtrudeFeature = ExtrudirDistancia(oCompDef, oPerfil, comprimentoCm, PartFeatureExtentDirectionEnum.kPositiveExtentDirection, PartFeatureOperationEnum.kJoinOperation)
+    NomearSeguro(oExtTampa, "Extrusao_Tampa")
+
+    ' Corte 45° ou 90° (mutuamente exclusivos)
+    If cortarEsquinas45 Then
+        oBoceto = NovoEsboco(oCompDef, 2, 1, False, "Esboco_Esquinas45_Tampa")
+
+        oPontos = oBoceto.SketchPoints
+        With oPontos
+            .Add(oTrans.CreatePoint2d(0, 0), False)
+            .Add(oTrans.CreatePoint2d(-larguraCanaletaCm, 0), False)
+            .Add(oTrans.CreatePoint2d(0, -larguraCanaletaCm), False)
+            .Add(oTrans.CreatePoint2d(-(comprimentoCm - larguraCanaletaCm), 0), False)
+            .Add(oTrans.CreatePoint2d(-comprimentoCm, 0), False)
+            .Add(oTrans.CreatePoint2d(-comprimentoCm, -larguraCanaletaCm), False)
+        End With
+
+        oLinhas = oBoceto.SketchLines
+        With oLinhas
+            .AddByTwoPoints(oPontos.Item(1), oPontos.Item(2))
+            .AddByTwoPoints(oPontos.Item(2), oPontos.Item(3))
+            .AddByTwoPoints(oPontos.Item(3), oPontos.Item(1))
+            .AddByTwoPoints(oPontos.Item(4), oPontos.Item(5))
+            .AddByTwoPoints(oPontos.Item(5), oPontos.Item(6))
+            .AddByTwoPoints(oPontos.Item(6), oPontos.Item(4))
+        End With
+
+        oPerfil = ObterPerfilValido(oBoceto, 2)
+        Dim oExtCorte As ExtrudeFeature = ExtrudirCorteAtravesando(oCompDef, oPerfil, System.Math.Max(larguraCanaletaCm, alturaCanaletaCm) + 0.1)
+        NomearSeguro(oExtCorte, "Corte45_Tampa")
+    ElseIf tipoCorte90 <> "Nenhum" Then
+        AplicarCorte90Tampa(oCompDef, larguraCanaletaCm, alturaCanaletaCm, comprimentoCm, tipoCorte90)
+    End If
+
+    SalvarDocumento(oDoc, caminhoTampa)
+    FecharDocumentoSeguro(oDoc)
+
+    '------------------------------------------------- 3. MONTAGEM CANALETA -----------------------------------------------------
+    Dim oDocMontagem As AssemblyDocument = NovaMontagem()
+    Dim oDefMontagem As AssemblyComponentDefinition = oDocMontagem.ComponentDefinition
+
+    Dim oMatrizPosicao As Matrix = oTrans.CreateMatrix()
+    Dim oCorpo As ComponentOccurrence = oDefMontagem.Occurrences.Add(caminhoCorpo, oMatrizPosicao)
+    oCorpo.Grounded = True
+
+    Dim oTampa As ComponentOccurrence = oDefMontagem.Occurrences.Add(caminhoTampa, oMatrizPosicao)
+
+    Dim oDefCorpo As PartComponentDefinition = DirectCast(oCorpo.Definition, PartComponentDefinition)
+    Dim oDefTampa As PartComponentDefinition = DirectCast(oTampa.Definition, PartComponentDefinition)
+    Dim oPlanoMont1 As Object = Nothing
+    Dim oPlanoMont2 As Object = Nothing
+
+    oCorpo.CreateGeometryProxy(oDefCorpo.WorkPlanes.Item(1), oPlanoMont1)
+    oTampa.CreateGeometryProxy(oDefTampa.WorkPlanes.Item(1), oPlanoMont2)
+    oDefMontagem.Constraints.AddFlushConstraint(oPlanoMont1, oPlanoMont2, 0.0)
+
+    oCorpo.CreateGeometryProxy(oDefCorpo.WorkPlanes.Item(3), oPlanoMont1)
+    oTampa.CreateGeometryProxy(oDefTampa.WorkPlanes.Item(3), oPlanoMont2)
+    oDefMontagem.Constraints.AddFlushConstraint(oPlanoMont1, oPlanoMont2, 0.0)
+
+    oCorpo.CreateGeometryProxy(oDefCorpo.WorkPlanes.Item(2), oPlanoMont1)
+    oTampa.CreateGeometryProxy(oDefTampa.WorkPlanes.Item(2), oPlanoMont2)
+    ' NOTA DE PROJETO: offset altura-0,4 faz a tampa (0,9 cm) sobressair 0,5 cm
+    ' alem da altura nominal e interferir com os labios do corpo (encaixe).
+    ' Se a tampa deve fechar rente, usar alturaCanaletaCm - 0.9.
+    oDefMontagem.Constraints.AddFlushConstraint(oPlanoMont1, oPlanoMont2, alturaCanaletaCm - 0.4)
+
+    oDocMontagem.Update()
+    If abrirAoFinal Then
+        Try
+            oDocMontagem.Views.Item(1).Fit()
+        Catch
+        End Try
+    End If
+    SalvarDocumento(oDocMontagem, caminhoCanaleta)
+    If Not abrirAoFinal Then FecharDocumentoSeguro(oDocMontagem)
+End Sub
+
+'====================================================================================================
+' CORTE 90° (ENCAIXE) NA TAMPA
+'====================================================================================================
+Private Sub AplicarCorte90Tampa( _
+    ByVal oCompDef As PartComponentDefinition, _
+    ByVal larguraCanaletaCm As Double, _
+    ByVal alturaCanaletaCm As Double, _
+    ByVal comprimentoCm As Double, _
+    ByVal tipoCorte90 As String)
+
+    tipoCorte90 = NormalizarTipoCorte90(tipoCorte90)
+    If tipoCorte90 = "Nenhum" Then Return
+    If comprimentoCm <= 2.0 * ENCAIXE_PROFUNDIDADE_CM Then
+        Throw New Exception("Comprimento insuficiente para o corte 90° nas duas extremidades.")
+    End If
+
+    Dim oTrans As TransientGeometry = ThisApplication.TransientGeometry
+    Dim cortarSuperior As Boolean = (tipoCorte90 = "Superior" OrElse tipoCorte90 = "Duplo")
+    Dim cortarInferior As Boolean = (tipoCorte90 = "Inferior" OrElse tipoCorte90 = "Duplo")
+    If Not cortarSuperior AndAlso Not cortarInferior Then Return
+    If larguraCanaletaCm <= ENCAIXE_LARGURA_ABAS_CM * 2.0 Then
+        Throw New Exception("Largura da canaleta (" & (FormatarMM(larguraCanaletaCm * 10.0)) & " mm) muito pequena para corte 90° (mínimo " & (FormatarMM(ENCAIXE_LARGURA_ABAS_CM * 2.0 * 10.0)) & " mm).")
+    End If
+
+    Dim oBoceto As PlanarSketch = NovoEsboco(oCompDef, 2, 1, False, "Esboco_Corte90")
+
+    Dim oPontos As SketchPoints = oBoceto.SketchPoints
+    Dim oLinhas As SketchLines = oBoceto.SketchLines
+
+    Dim prof As Double = ENCAIXE_PROFUNDIDADE_CM
+    Dim margemCorte As Double = ENCAIXE_FOLGA_CM
+    Dim largAba As Double = ENCAIXE_LARGURA_ABAS_CM
+
+    ' Extrusao do corte usa a maior dimensao + margem: atravessa a tampa
+    ' independentemente de o plano XZ extrudar na largura ou na altura.
+    ' ---- Extremidade inicial (comprimento 0; X do esboço = -comprimento) ----
+    If cortarSuperior Then
+        Dim p1 As SketchPoint = oPontos.Add(oTrans.CreatePoint2d(0.0, 0.0), False)
+        Dim p2 As SketchPoint = oPontos.Add(oTrans.CreatePoint2d(-prof, 0.0), False)
+        Dim p3 As SketchPoint = oPontos.Add(oTrans.CreatePoint2d(-prof, -largAba), False)
+        Dim p4 As SketchPoint = oPontos.Add(oTrans.CreatePoint2d(0.0, -largAba), False)
+        oLinhas.AddByTwoPoints(p1, p2)
+        oLinhas.AddByTwoPoints(p2, p3)
+        oLinhas.AddByTwoPoints(p3, p4)
+        oLinhas.AddByTwoPoints(p4, p1)
+    End If
+
+    If cortarInferior Then
+        Dim p5 As SketchPoint = oPontos.Add(oTrans.CreatePoint2d(0.0, -(larguraCanaletaCm - largAba)), False)
+        Dim p6 As SketchPoint = oPontos.Add(oTrans.CreatePoint2d(-prof, -(larguraCanaletaCm - largAba)), False)
+        Dim p7 As SketchPoint = oPontos.Add(oTrans.CreatePoint2d(-prof, -larguraCanaletaCm), False)
+        Dim p8 As SketchPoint = oPontos.Add(oTrans.CreatePoint2d(0.0, -larguraCanaletaCm), False)
+        oLinhas.AddByTwoPoints(p5, p6)
+        oLinhas.AddByTwoPoints(p6, p7)
+        oLinhas.AddByTwoPoints(p7, p8)
+        oLinhas.AddByTwoPoints(p8, p5)
+    End If
+
+    ' ---- Extremidade final (comprimento total) ----
+    If cortarSuperior Then
+        Dim p9 As SketchPoint = oPontos.Add(oTrans.CreatePoint2d(-(comprimentoCm - prof), 0.0), False)
+        Dim p10 As SketchPoint = oPontos.Add(oTrans.CreatePoint2d(-comprimentoCm, 0.0), False)
+        Dim p11 As SketchPoint = oPontos.Add(oTrans.CreatePoint2d(-comprimentoCm, -largAba), False)
+        Dim p12 As SketchPoint = oPontos.Add(oTrans.CreatePoint2d(-(comprimentoCm - prof), -largAba), False)
+        oLinhas.AddByTwoPoints(p9, p10)
+        oLinhas.AddByTwoPoints(p10, p11)
+        oLinhas.AddByTwoPoints(p11, p12)
+        oLinhas.AddByTwoPoints(p12, p9)
+    End If
+
+    If cortarInferior Then
+        Dim p13 As SketchPoint = oPontos.Add(oTrans.CreatePoint2d(-(comprimentoCm - prof), -(larguraCanaletaCm - largAba)), False)
+        Dim p14 As SketchPoint = oPontos.Add(oTrans.CreatePoint2d(-comprimentoCm, -(larguraCanaletaCm - largAba)), False)
+        Dim p15 As SketchPoint = oPontos.Add(oTrans.CreatePoint2d(-comprimentoCm, -larguraCanaletaCm), False)
+        Dim p16 As SketchPoint = oPontos.Add(oTrans.CreatePoint2d(-(comprimentoCm - prof), -larguraCanaletaCm), False)
+        oLinhas.AddByTwoPoints(p13, p14)
+        oLinhas.AddByTwoPoints(p14, p15)
+        oLinhas.AddByTwoPoints(p15, p16)
+        oLinhas.AddByTwoPoints(p16, p13)
+    End If
+
+    Dim caminhos As Integer = (If(cortarSuperior, 2, 0) + If(cortarInferior, 2, 0))
+    Dim oPerfil As Profile = ObterPerfilValido(oBoceto, caminhos)
+    Dim oExt As ExtrudeFeature = ExtrudirCorteAtravesando(oCompDef, oPerfil, System.Math.Max(larguraCanaletaCm, alturaCanaletaCm) + margemCorte)
+    NomearSeguro(oExt, "Corte90_" & tipoCorte90)
+End Sub
+
+'====================================================================================================
+' MOTOR DE CRIAÇÃO DO TRILHO DIN
+'====================================================================================================
+Private Sub CriarPecaTrilho( _
+    ByVal etiquetaTrilho As String, _
+    ByVal tipoFuro As String, _
+    ByVal comprimentoMM As Double, _
+    ByVal caminhoTrilho As String, _
+    ByVal abrirAoFinal As Boolean, _
+    Optional ByVal descartarAlteracoesConfirmado As Boolean = False)
+
+    If Not NumeroFinitoPositivo(comprimentoMM) Then Throw New ArgumentException("Comprimento do trilho deve ser positivo e finito.")
+    If comprimentoMM < COMPRIMENTO_MIN_MM OrElse comprimentoMM > COMPRIMENTO_MAX_MM Then
+        Throw New ArgumentException("Comprimento fora da faixa (" & (FormatarMM(COMPRIMENTO_MIN_MM)) & " a " & (FormatarMM(COMPRIMENTO_MAX_MM)) & " mm): " & (FormatarMM(comprimentoMM)) & " mm.")
+    End If
+    If Not ModelosTrilhoSuportados().Contains(etiquetaTrilho) Then
+        Throw New ArgumentException("Modelo de trilho DIN desconhecido: " & etiquetaTrilho)
+    End If
+    ValidarCaminhoSaida(caminhoTrilho, ".ipt")
+    If tipoFuro <> "Extremos" AndAlso tipoFuro <> "Passo 25 mm" AndAlso
+       tipoFuro <> "Passo 50 mm" AndAlso tipoFuro <> "Sem furação" Then
+        Throw New ArgumentException("Tipo de furação desconhecido: " & tipoFuro)
+    End If
+
+    Dim comprimentoCm As Double = comprimentoMM / 10.0
+    Dim oTrans As TransientGeometry = ThisApplication.TransientGeometry
+
+    FecharSeAberto(caminhoTrilho, descartarAlteracoesConfirmado)
+
+    Dim oDoc As PartDocument = NovaPeca()
+    Dim oCompDef As PartComponentDefinition = oDoc.ComponentDefinition
+
+    Dim oBoceto As PlanarSketch = NovoEsboco(oCompDef, 1, 2, True, "Esboco_Trilho")
+
+    Dim P1X, P2X, P3X, P4X, P5X, P6X, P7X, P8X, P9X, P10X, P11X, P12X, P13X, P14X As Double
+    Dim P15X, P16X, P17X, P18X, P19X, P20X, P21X, P22X, P23X, P24X, P25X, P26X, P27X, P28X As Double
+    Dim P1Y, P2Y, P3Y, P4Y, P5Y, P6Y, P7Y, P8Y, P9Y, P10Y, P11Y, P12Y, P13Y, P14Y As Double
+    Dim P15Y, P16Y, P17Y, P18Y, P19Y, P20Y, P21Y, P22Y, P23Y, P24Y, P25Y, P26Y, P27Y, P28Y As Double
+
+    Select Case etiquetaTrilho
+        Case "35x7.5"
+            P1X = 0 : P1Y = 0 : P2X = 0 : P2Y = -0.1 : P3X = 0.35 : P3Y = -0.1 : P4X = 0.4 : P4Y = -0.15 : P5X = 0.4 : P5Y = -0.7
+            P6X = 0.45 : P6Y = -0.75 : P7X = 3.05 : P7Y = -0.75 : P8X = 3.1 : P8Y = -0.7 : P9X = 3.1 : P9Y = -0.15 : P10X = 3.15 : P10Y = -0.1
+            P11X = 3.5 : P11Y = -0.1 : P12X = 3.5 : P12Y = 0 : P13X = 3.05 : P13Y = 0 : P14X = 3 : P14Y = -0.05 : P15X = 3 : P15Y = -0.6
+            P16X = 2.95 : P16Y = -0.65 : P17X = 0.55 : P17Y = -0.65 : P18X = 0.5 : P18Y = -0.6 : P19X = 0.5 : P19Y = -0.05 : P20X = 0.45 : P20Y = 0
+            P21X = 0.35 : P21Y = -0.15 : P22X = 0.45 : P22Y = -0.7 : P23X = 3.05 : P23Y = -0.7 : P24X = 3.15 : P24Y = -0.15 : P25X = 3.05 : P25Y = -0.05
+            P26X = 2.95 : P26Y = -0.6 : P27X = 0.55 : P27Y = -0.6 : P28X = 0.45 : P28Y = -0.05
+        Case "35x15"
+            P1X = 0 : P1Y = 0 : P2X = 0 : P2Y = -0.1 : P3X = 0.35 : P3Y = -0.1 : P4X = 0.4 : P4Y = -0.15 : P5X = 0.4 : P5Y = -1.45
+            P6X = 0.45 : P6Y = -1.5 : P7X = 3.05 : P7Y = -1.5 : P8X = 3.1 : P8Y = -1.45 : P9X = 3.1 : P9Y = -0.15 : P10X = 3.15 : P10Y = -0.1
+            P11X = 3.5 : P11Y = -0.1 : P12X = 3.5 : P12Y = 0 : P13X = 3.05 : P13Y = 0 : P14X = 3 : P14Y = -0.05 : P15X = 3 : P15Y = -1.35
+            P16X = 2.95 : P16Y = -1.4 : P17X = 0.55 : P17Y = -1.4 : P18X = 0.5 : P18Y = -1.35 : P19X = 0.5 : P19Y = -0.05 : P20X = 0.45 : P20Y = 0
+            P21X = 0.35 : P21Y = -0.15 : P22X = 0.45 : P22Y = -1.45 : P23X = 3.05 : P23Y = -1.45 : P24X = 3.15 : P24Y = -0.15 : P25X = 3.05 : P25Y = -0.05
+            P26X = 2.95 : P26Y = -1.35 : P27X = 0.55 : P27Y = -1.35 : P28X = 0.45 : P28Y = -0.05
+        Case "15x5.5"
+            P1X = 0 : P1Y = 0 : P2X = 0 : P2Y = -0.1 : P3X = 0.175 : P3Y = -0.1 : P4X = 0.225 : P4Y = -0.15 : P5X = 0.225 : P5Y = -0.5
+            P6X = 0.275 : P6Y = -0.55 : P7X = 1.225 : P7Y = -0.55 : P8X = 1.275 : P8Y = -0.5 : P9X = 1.275 : P9Y = -0.15 : P10X = 1.325 : P10Y = -0.1
+            P11X = 1.5 : P11Y = -0.1 : P12X = 1.5 : P12Y = 0 : P13X = 1.225 : P13Y = 0 : P14X = 1.175 : P14Y = -0.05 : P15X = 1.175 : P15Y = -0.4
+            P16X = 1.125 : P16Y = -0.45 : P17X = 0.375 : P17Y = -0.45 : P18X = 0.325 : P18Y = -0.4 : P19X = 0.325 : P19Y = -0.05 : P20X = 0.275 : P20Y = 0
+            P21X = 0.175 : P21Y = -0.15 : P22X = 0.275 : P22Y = -0.5 : P23X = 1.225 : P23Y = -0.5 : P24X = 1.325 : P24Y = -0.15 : P25X = 1.225 : P25Y = -0.05
+            P26X = 1.125 : P26Y = -0.4 : P27X = 0.375 : P27Y = -0.4 : P28X = 0.275 : P28Y = -0.05
+        Case "32x15"
+            P1X = 1 : P1Y = -0.1 : P2X = 1 : P2Y = 0 : P3X = 0.05 : P3Y = 0 : P4X = 0 : P4Y = -0.05 : P5X = 0 : P5Y = -1.45
+            P6X = 0.05 : P6Y = -1.5 : P7X = 3.15 : P7Y = -1.5 : P8X = 3.2 : P8Y = -1.45 : P9X = 3.2 : P9Y = -0.75 : P10X = 3.15 : P10Y = -0.7
+            P11X = 2.2 : P11Y = -0.7 : P12X = 2.2 : P12Y = -0.8 : P13X = 3.05 : P13Y = -0.8 : P14X = 3.1 : P14Y = -0.85 : P15X = 3.1 : P15Y = -1.35
+            P16X = 3.05 : P16Y = -1.4 : P17X = 0.15 : P17Y = -1.4 : P18X = 0.1 : P18Y = -1.35 : P19X = 0.1 : P19Y = -0.15 : P20X = 0.15 : P20Y = -0.1
+            P21X = 0.05 : P21Y = -0.05 : P22X = 0.05 : P22Y = -1.45 : P23X = 3.15 : P23Y = -1.45 : P24X = 3.15 : P24Y = -0.75 : P25X = 3.05 : P25Y = -0.85
+            P26X = 3.05 : P26Y = -1.35 : P27X = 0.15 : P27Y = -1.35 : P28X = 0.15 : P28Y = -0.15
+        Case Else
+            Throw New ArgumentException("Modelo de trilho DIN desconhecido: " & etiquetaTrilho)
+    End Select
+
+    Dim oPontos As SketchPoints = oBoceto.SketchPoints
+    With oPontos
+        .Add(oTrans.CreatePoint2d(P1X, P1Y), False) : .Add(oTrans.CreatePoint2d(P2X, P2Y), False) : .Add(oTrans.CreatePoint2d(P3X, P3Y), False)
+        .Add(oTrans.CreatePoint2d(P4X, P4Y), False) : .Add(oTrans.CreatePoint2d(P5X, P5Y), False) : .Add(oTrans.CreatePoint2d(P6X, P6Y), False)
+        .Add(oTrans.CreatePoint2d(P7X, P7Y), False) : .Add(oTrans.CreatePoint2d(P8X, P8Y), False) : .Add(oTrans.CreatePoint2d(P9X, P9Y), False)
+        .Add(oTrans.CreatePoint2d(P10X, P10Y), False) : .Add(oTrans.CreatePoint2d(P11X, P11Y), False) : .Add(oTrans.CreatePoint2d(P12X, P12Y), False)
+        .Add(oTrans.CreatePoint2d(P13X, P13Y), False) : .Add(oTrans.CreatePoint2d(P14X, P14Y), False) : .Add(oTrans.CreatePoint2d(P15X, P15Y), False)
+        .Add(oTrans.CreatePoint2d(P16X, P16Y), False) : .Add(oTrans.CreatePoint2d(P17X, P17Y), False) : .Add(oTrans.CreatePoint2d(P18X, P18Y), False)
+        .Add(oTrans.CreatePoint2d(P19X, P19Y), False) : .Add(oTrans.CreatePoint2d(P20X, P20Y), False) : .Add(oTrans.CreatePoint2d(P21X, P21Y), False)
+        .Add(oTrans.CreatePoint2d(P22X, P22Y), False) : .Add(oTrans.CreatePoint2d(P23X, P23Y), False) : .Add(oTrans.CreatePoint2d(P24X, P24Y), False)
+        .Add(oTrans.CreatePoint2d(P25X, P25Y), False) : .Add(oTrans.CreatePoint2d(P26X, P26Y), False) : .Add(oTrans.CreatePoint2d(P27X, P27Y), False)
+        .Add(oTrans.CreatePoint2d(P28X, P28Y), False)
+    End With
+
+    Dim oLinhas As SketchLines = oBoceto.SketchLines
+    With oLinhas
+        .AddByTwoPoints(oPontos.Item(1), oPontos.Item(2)) : .AddByTwoPoints(oPontos.Item(2), oPontos.Item(3)) : .AddByTwoPoints(oPontos.Item(4), oPontos.Item(5))
+        .AddByTwoPoints(oPontos.Item(6), oPontos.Item(7)) : .AddByTwoPoints(oPontos.Item(8), oPontos.Item(9)) : .AddByTwoPoints(oPontos.Item(10), oPontos.Item(11))
+        .AddByTwoPoints(oPontos.Item(11), oPontos.Item(12)) : .AddByTwoPoints(oPontos.Item(12), oPontos.Item(13)) : .AddByTwoPoints(oPontos.Item(14), oPontos.Item(15))
+        .AddByTwoPoints(oPontos.Item(16), oPontos.Item(17)) : .AddByTwoPoints(oPontos.Item(18), oPontos.Item(19)) : .AddByTwoPoints(oPontos.Item(20), oPontos.Item(1))
+    End With
+
+    Dim oArcos As SketchArcs = oBoceto.SketchArcs
+    If etiquetaTrilho = "35x7.5" OrElse etiquetaTrilho = "35x15" OrElse etiquetaTrilho = "15x5.5" Then
+        With oArcos
+            .AddByCenterStartEndPoint(oPontos.Item(21), oPontos.Item(4), oPontos.Item(3))
+            .AddByCenterStartEndPoint(oPontos.Item(22), oPontos.Item(5), oPontos.Item(6))
+            .AddByCenterStartEndPoint(oPontos.Item(23), oPontos.Item(7), oPontos.Item(8))
+            .AddByCenterStartEndPoint(oPontos.Item(24), oPontos.Item(10), oPontos.Item(9))
+            .AddByCenterStartEndPoint(oPontos.Item(25), oPontos.Item(13), oPontos.Item(14))
+            .AddByCenterStartEndPoint(oPontos.Item(26), oPontos.Item(16), oPontos.Item(15))
+            .AddByCenterStartEndPoint(oPontos.Item(27), oPontos.Item(18), oPontos.Item(17))
+            .AddByCenterStartEndPoint(oPontos.Item(28), oPontos.Item(19), oPontos.Item(20))
+        End With
+    Else
+        With oArcos
+            .AddByCenterStartEndPoint(oPontos.Item(21), oPontos.Item(3), oPontos.Item(4))
+            .AddByCenterStartEndPoint(oPontos.Item(22), oPontos.Item(5), oPontos.Item(6))
+            .AddByCenterStartEndPoint(oPontos.Item(23), oPontos.Item(7), oPontos.Item(8))
+            .AddByCenterStartEndPoint(oPontos.Item(24), oPontos.Item(9), oPontos.Item(10))
+            .AddByCenterStartEndPoint(oPontos.Item(25), oPontos.Item(14), oPontos.Item(13))
+            .AddByCenterStartEndPoint(oPontos.Item(26), oPontos.Item(16), oPontos.Item(15))
+            .AddByCenterStartEndPoint(oPontos.Item(27), oPontos.Item(18), oPontos.Item(17))
+            .AddByCenterStartEndPoint(oPontos.Item(28), oPontos.Item(20), oPontos.Item(19))
+        End With
+    End If
+
+    Dim oPerfil As Profile = ObterPerfilValido(oBoceto, 1)
+    Dim oExtTrilho As ExtrudeFeature = ExtrudirDistancia(oCompDef, oPerfil, comprimentoCm, PartFeatureExtentDirectionEnum.kPositiveExtentDirection, PartFeatureOperationEnum.kJoinOperation)
+    NomearSeguro(oExtTrilho, "Extrusao_Trilho")
+
+    '------------------------------------------------------ Furação do Trilho -----------------------------------------------------
+    If tipoFuro = "Extremos" OrElse tipoFuro = "Passo 25 mm" OrElse tipoFuro = "Passo 50 mm" Then
+        oBoceto = NovoEsboco(oCompDef, 3, 1, True, "Esboco_Furos")
+
+        If tipoFuro = "Extremos" Then
+            Dim A1X, A2X, A3X, A4X, A5X, A6X, A7X, A8X, A9X, A10X As Double
+            Dim A1Y, A2Y, A3Y, A4Y, A5Y, A6Y, A7Y, A8Y, A9Y, A10Y As Double
+
+            If etiquetaTrilho = "35x7.5" OrElse etiquetaTrilho = "35x15" Then
+                A1X = 0 : A1Y = 1.49 : A2X = 1 : A2Y = 1.49 : A3X = 1 : A3Y = 2.01 : A4X = 0 : A4Y = 2.01 : A5X = 1 : A5Y = 1.75
+                A6X = comprimentoCm - 1 : A6Y = 1.49 : A7X = comprimentoCm : A7Y = 1.49 : A8X = comprimentoCm : A8Y = 2.01
+                A9X = comprimentoCm - 1 : A9Y = 2.01 : A10X = comprimentoCm - 1 : A10Y = 1.75
+            ElseIf etiquetaTrilho = "15x5.5" Then
+                A1X = 0 : A1Y = 0.54 : A2X = 0.8 : A2Y = 0.54 : A3X = 0.8 : A3Y = 0.96 : A4X = 0 : A4Y = 0.96 : A5X = 0.8 : A5Y = 0.75
+                A6X = comprimentoCm - 0.8 : A6Y = 0.54 : A7X = comprimentoCm : A7Y = 0.54 : A8X = comprimentoCm : A8Y = 0.96
+                A9X = comprimentoCm - 0.8 : A9Y = 0.96 : A10X = comprimentoCm - 0.8 : A10Y = 0.75
+            Else
+                A1X = 0 : A1Y = 1.34 : A2X = 1 : A2Y = 1.34 : A3X = 1 : A3Y = 1.86 : A4X = 0 : A4Y = 1.86 : A5X = 1 : A5Y = 1.6
+                A6X = comprimentoCm - 1 : A6Y = 1.34 : A7X = comprimentoCm : A7Y = 1.34 : A8X = comprimentoCm : A8Y = 1.86
+                A9X = comprimentoCm - 1 : A9Y = 1.86 : A10X = comprimentoCm - 1 : A10Y = 1.6
+            End If
+
+            oPontos = oBoceto.SketchPoints
+            With oPontos
+                .Add(oTrans.CreatePoint2d(A1X, A1Y), False) : .Add(oTrans.CreatePoint2d(A2X, A2Y), False) : .Add(oTrans.CreatePoint2d(A3X, A3Y), False)
+                .Add(oTrans.CreatePoint2d(A4X, A4Y), False) : .Add(oTrans.CreatePoint2d(A5X, A5Y), False) : .Add(oTrans.CreatePoint2d(A6X, A6Y), False)
+                .Add(oTrans.CreatePoint2d(A7X, A7Y), False) : .Add(oTrans.CreatePoint2d(A8X, A8Y), False) : .Add(oTrans.CreatePoint2d(A9X, A9Y), False)
+                .Add(oTrans.CreatePoint2d(A10X, A10Y), False)
+            End With
+
+            oLinhas = oBoceto.SketchLines
+            With oLinhas
+                .AddByTwoPoints(oPontos.Item(1), oPontos.Item(2)) : .AddByTwoPoints(oPontos.Item(3), oPontos.Item(4)) : .AddByTwoPoints(oPontos.Item(4), oPontos.Item(1))
+                .AddByTwoPoints(oPontos.Item(6), oPontos.Item(7)) : .AddByTwoPoints(oPontos.Item(8), oPontos.Item(9)) : .AddByTwoPoints(oPontos.Item(7), oPontos.Item(8))
+            End With
+
+            oArcos = oBoceto.SketchArcs
+            With oArcos
+                .AddByCenterStartEndPoint(oPontos.Item(5), oPontos.Item(2), oPontos.Item(3))
+                .AddByCenterStartEndPoint(oPontos.Item(10), oPontos.Item(9), oPontos.Item(6))
+            End With
+
+            oPerfil = ObterPerfilValido(oBoceto, 2)
+            Dim oExtFuroExt As ExtrudeFeature = ExtrudirCorteAtravesando(oCompDef, oPerfil, PROFUNDIDADE_FURO_TRILHO_CM)
+            NomearSeguro(oExtFuroExt, "Furos_Extremos")
+        Else
+            Dim B1X, B2X, B3X, B4X, B5X, B6X As Double
+            Dim B1Y, B2Y, B3Y, B4Y, B5Y, B6Y As Double
+
+            If etiquetaTrilho = "35x7.5" OrElse etiquetaTrilho = "35x15" Then
+                B1X = 0.76 : B1Y = 1.49 : B2X = 2.04 : B2Y = 1.49 : B3X = 2.04 : B3Y = 2.01 : B4X = 0.76 : B4Y = 2.01 : B5X = 0.76 : B5Y = 1.75 : B6X = 2.04 : B6Y = 1.75
+            ElseIf etiquetaTrilho = "15x5.5" Then
+                B1X = 0.71 : B1Y = 0.54 : B2X = 1.51 : B2Y = 0.54 : B3X = 1.51 : B3Y = 0.96 : B4X = 0.71 : B4Y = 0.96 : B5X = 0.71 : B5Y = 0.75 : B6X = 1.51 : B6Y = 0.75
+            Else
+                B1X = 0.76 : B1Y = 1.34 : B2X = 2.04 : B2Y = 1.34 : B3X = 2.04 : B3Y = 1.86 : B4X = 0.76 : B4Y = 1.86 : B5X = 0.76 : B5Y = 1.6 : B6X = 2.04 : B6Y = 1.6
+            End If
+
+            oPontos = oBoceto.SketchPoints
+            With oPontos
+                .Add(oTrans.CreatePoint2d(B1X, B1Y), False) : .Add(oTrans.CreatePoint2d(B2X, B2Y), False) : .Add(oTrans.CreatePoint2d(B3X, B3Y), False)
+                .Add(oTrans.CreatePoint2d(B4X, B4Y), False) : .Add(oTrans.CreatePoint2d(B5X, B5Y), False) : .Add(oTrans.CreatePoint2d(B6X, B6Y), False)
+            End With
+
+            oLinhas = oBoceto.SketchLines
+            With oLinhas
+                .AddByTwoPoints(oPontos.Item(1), oPontos.Item(2))
+                .AddByTwoPoints(oPontos.Item(3), oPontos.Item(4))
+            End With
+
+            oArcos = oBoceto.SketchArcs
+            With oArcos
+                .AddByCenterStartEndPoint(oPontos.Item(5), oPontos.Item(4), oPontos.Item(1))
+                .AddByCenterStartEndPoint(oPontos.Item(6), oPontos.Item(2), oPontos.Item(3))
+            End With
+
+            oPerfil = ObterPerfilValido(oBoceto, 1)
+            Dim oExtFuro As ExtrudeFeature = ExtrudirCorteAtravesando(oCompDef, oPerfil, PROFUNDIDADE_FURO_TRILHO_CM)
+            NomearSeguro(oExtFuro, "Furos_Trilho")
+
+            ' B2X e onde termina o primeiro furo.
+            Dim passoCm As Double = If(tipoFuro = "Passo 25 mm", PASSO_FURO_TRILHO_25_CM, PASSO_FURO_TRILHO_50_CM)
+            Dim quantidadeFuros As Integer = ContarRepeticoes(comprimentoCm - B1X, B2X, passoCm)  ' margem final = B1X (simetria)
+            If quantidadeFuros >= 2 Then
+                CriarPadraoLinearX(oCompDef, oExtFuro, quantidadeFuros, passoCm)
+            End If
+        End If
+    End If
+
+    If abrirAoFinal Then
+        Try
+            oDoc.Views.Item(1).Fit()
+        Catch
+        End Try
+    End If
+    SalvarDocumento(oDoc, caminhoTrilho)
+    If Not abrirAoFinal Then FecharDocumentoSeguro(oDoc)
+End Sub
